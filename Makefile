@@ -217,6 +217,8 @@ test:
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall -Wextra tests/host/dp_stream_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/dp_stream_test
 	./build/dp_stream_test
+	clang++ -std=c++17 -Wall -Wextra tests/host/monitor_test.cpp -o build/monitor_test
+	build/monitor_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
