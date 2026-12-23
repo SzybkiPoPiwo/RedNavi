@@ -19,3 +19,7 @@ The runs were made with this work on top of commit `bc166c9`. The branch as it i
 | encoder switched to DSC before (the submitted order) | 5 in a row | 5, each at the first start (`dsc-starts` 1) |
 
 One GPU hang happened the same evening, about ten seconds after an automatic switch to 240 Hz with DSC that followed the login directly: WindowServer waited for the GPU and was restarted by the watchdog until the machine was restarted. A switch by hand about two and a half minutes after the login did not hang. The cause is not known.
+
+## Sound
+
+`sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
