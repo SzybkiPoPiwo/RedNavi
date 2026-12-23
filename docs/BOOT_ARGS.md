@@ -119,6 +119,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 |---|---|
 | `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
 | `rednavi_ladder32` | RX 7700 XT only: 1 to 5, the same for that card ([NAVI32_7700XT_LADDER.md](NAVI32_7700XT_LADDER.md)). |
+| `rednavi_trialdp` | RX 7700 XT 1458:2414 only, local experiment: rung 5 takes over a lit 3440x1440 60 Hz DisplayPort picture. |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
 
 ## The older DisplayPort path

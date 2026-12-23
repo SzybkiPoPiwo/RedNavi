@@ -18,7 +18,7 @@ for name in SOURCES:
     text = (ROOT / name).read_text()
     if re.search(r'PE_parse_boot_argn\s*\(', text):
         errors.append(f"{name} calls PE_parse_boot_argn itself")
-    read |= set(re.findall(r'bootArg\("(rednavi_\w+)"', text))
+    read |= set(re.findall(r'(?:bootArg|opt)\("(rednavi_\w+)"', text))
 
 # A row of a table in the doc starts with | `name` or | `name=value`: the value of a default is the one of the header.
 doc = {}

@@ -392,6 +392,7 @@ class RedNaviProbe : public IOService {
     bool bootDefaults {false};                       // a boot-arg that is not given takes its value from kRNBootDefaults (set in probe(), rn_boot_args.h)
     bool atomicsOn {false};                          // the GPU may send PCIe AtomicOps to host memory (enableAtomicOps)
     bool bootArg(const char *name, void *value, int size) const { return rn_boot_arg(bootDefaults, name, value, size); }
+    bool trialDP {false};
     uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
     bool vmReady {false};
     int vmAlloc();                                   // an address space with an empty root table, or -1 when kVmSpaces are open
@@ -655,7 +656,24 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !verified ? "off: this board is not verified for writing" : "off: built without all the firmware headers");
     // Take the framebuffer slot only when a framebuffer will be published: otherwise (rednavi_safe=1, rednavi_fb=0) the firmware's one must stay, or the machine has no picture.
     uint32_t fb = 0;
-    const bool display = verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1;
+    // Private DP experiment. Do not mark the entire 12 GB family as verified.
+    // Copyright (c) 2026 Mateusz Bierowiec (@SzybkiPoPiwo)
+    trialDP = false;
+#if defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW)
+    auto opt = [&](const char *name) -> uint32_t {
+        uint32_t value = 0;
+        return bootArg(name, &value, sizeof(value)) ? value : 0;
+    };
+    trialDP = !verified && !rn_boot_safe() && opt("rednavi_trialdp") == 1 &&
+        dev->configRead16(0) == 0x1002 && dev->configRead16(2) == 0x747e &&
+        dev->configRead16(0x2c) == 0x1458 && dev->configRead16(0x2e) == 0x2414 &&
+        vramMB >= 12224 && vramMB <= 12352 && !strcmp(RN_FW_ASIC,"Navi 32") &&
+        opt("rednavi_ladder32") == 5 && opt("rednavi_dp_switch") == 3 &&
+        opt("rednavi_fb") == 1 && opt("rednavi_gfx_queue") == 1 &&
+        opt("rednavi_sdma_test") == 1 && opt("rednavi_gfx_cg") == 1 &&
+        !opt("rednavi_accel2") && !opt("rednavi_dcn_replay") && !opt("rednavi_dmub_load");
+#endif
+    const bool display = trialDP || (verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1);
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
     return display == fbSlot ? this : nullptr;
@@ -2376,6 +2394,13 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     selPitch = pitch;
     frontSurface = 0;
     if (look) return finish(true);
+    if (trialDP) {
+        IODeviceMemory *bar = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+        const uint64_t end = kRNScanoutVramOff + static_cast<uint64_t>(pitch) * height * 4;
+        if (!dp || !bar || end > bar->getLength() || end > kRNCursorVramOff ||
+            width != 3440 || height != 1440 || pitch != 3456 || selMode.refresh_hz != 60)
+            return finish(false);
+    }
     // 5. The splash into surface 0, then the plane's address (the low half latches the pair at the next vertical update).
     step = 5;
     fillScanout();
@@ -2385,6 +2410,13 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
     hdmiPipe = true;
     pipeReady = true;
+    if (trialDP) {
+        dpPath = dp;
+        dpActive = dpProbed = true;
+        hdmiModeset = false;
+        setProperty("dp-phy", static_cast<uint64_t>(dp->phy_id), 32);
+        return finish(true);
+    }
     if (!dp) {
         const uint32_t beCntl = R(0x20b1 + tmdsBe * 0x100), feMask = (beCntl >> 8) & 0x7f;
         if (feMask && !(feMask & (feMask - 1)) && feMask <= 0x10 && ((beCntl >> 28) & 7) <= 4)
@@ -6373,9 +6405,17 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
                     hdmiSurvey();
                     publishBootPipe();
                     step("display takeover check");
-                    hdmiInherit(true);              // "hdmi-inherit": ok 1 when the takeover of the default boot would accept this pipe, else the step that refused it
+                    if (trialDP && board && board->vram_mb == 12288 && !getProperty("sdma-skip")) {
+                        step("trial DP inherit");
+                        if (hdmiInherit(false)) {
+                            step("trial DP publish");
+                            publishFramebuffer();
+                        }
+                        setProperty("trial-dp", fbReady ? "published" : "failed");
+                    } else hdmiInherit(true);              // "hdmi-inherit": ok 1 when the takeover of the default boot would accept this pipe, else the step that refused it
                 }
-                result(getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 5 ? "rung5-done" : rung == 4 ? "rung4-done" : "rung3-done");
+                if (trialDP) result(fbReady ? "trial-dp-published" : "trial-dp-failed");
+                else result(getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 5 ? "rung5-done" : rung == 4 ? "rung4-done" : "rung3-done");
             }
         } else {
             step("smu messages");
