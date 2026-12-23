@@ -9,3 +9,13 @@ The runs were made with this work on top of commit `bc166c9`. The branch as it i
 | `black-before.txt` | 1920x1080@60 | the driver before the change: lanes trained, DPCD 205h = 00, black |
 | `3440x1440-120.txt` | 3440x1440@120 | HBR2, 8 bits per colour, first try |
 | `3440x1440-240-6bpc.txt` | 3440x1440@240 | HBR3, 6 bits per colour, first try |
+| `3440x1440-240-dsc.txt` | 3440x1440@240 | DSC and FEC, 10 bits per colour, about ten minutes after the switch |
+
+## DSC, every try
+
+| Driver | Tries | Video started |
+|---|---|---|
+| encoder switched to DSC after its FIFOs were reset | 4 | 2 (in the other 2 the driver went on to 6 bits per colour) |
+| encoder switched to DSC before (the submitted order) | 5 in a row | 5, each at the first start (`dsc-starts` 1) |
+
+One GPU hang happened the same evening, about ten seconds after an automatic switch to 240 Hz with DSC that followed the login directly: WindowServer waited for the GPU and was restarted by the watchdog until the machine was restarted. A switch by hand about two and a half minutes after the login did not hang. The cause is not known.
