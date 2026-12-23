@@ -89,6 +89,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include "edid.h"
 #include "rn_ddc.h"
+#include "rn_monitor.h"
 #include "mode_regs.h"
 #include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -567,10 +568,12 @@ private:
     friend bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write);
     // DDC/CI: brightness and volume of the monitor (properties ddc-set and ddc-get).
     IOLock *ddcLock {nullptr};
+    friend bool rn_display_brightness(uint16_t value);
     bool ddcTransfer(uint32_t action, uint8_t *data, uint32_t len, uint32_t *got);
     bool ddcWrite(const uint8_t *msg, uint32_t len, bool bytes);
     IOReturn ddcSet(uint8_t vcp, uint16_t value);
     IOReturn ddcGet(uint8_t vcp, uint16_t *value = nullptr, uint16_t *maximum = nullptr);
+    void monitorStart();
     bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
@@ -2227,6 +2230,7 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         const uint32_t v = set->unsigned32BitValue();
         if (v >> 24) return kIOReturnBadArgument;
         const IOReturn rc = ddcSet(static_cast<uint8_t>(v >> 16), static_cast<uint16_t>(v));
+        if (rc == kIOReturnSuccess && v >> 16 == 0x10) rn_monitor_changed(static_cast<uint16_t>(v));
         return rc;
     }
     if (OSNumber *get = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("ddc-get")) : nullptr) {      // answer in the property ddc-XX
@@ -2587,7 +2591,37 @@ IOReturn RedNaviProbe::ddcGet(uint8_t vcp, uint16_t *value, uint16_t *maximum) {
     return ok ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
-static RedNaviProbe *audioProbe;       // the display of kern_audio.cpp
+static RedNaviProbe *audioProbe;       // the display of kern_audio.cpp and kern_monitor.cpp
+
+bool rn_display_brightness(uint16_t value) { return audioProbe && audioProbe->ddcSet(0x10, value) == kIOReturnSuccess; }
+
+// The brightness slider of macOS (rn_monitor.h), for a DisplayPort monitor that answers DDC/CI: a HID device, and its container ID in the EDID the framebuffer
+// reads. Before the probe is registered, since the framebuffer reads the EDID once. rednavi_brightness=0 leaves both out.
+void RedNaviProbe::monitorStart() {
+    uint32_t want = 1;
+    if (bootArg("rednavi_brightness", &want, sizeof(want)) && !want) return;
+    uint16_t value = 0, max = 0;
+    if (!dpActive || ddcGet(0x10, &value, &max) != kIOReturnSuccess || !max) { setProperty("monitor-hid", "the monitor has no brightness over DDC/CI"); return; }
+    OSObject *const o = copyProperty("edid");
+    OSData *const old = OSDynamicCast(OSData, o);
+    static uint8_t edid[640];
+    uint8_t id[16];
+    char text[37];
+    uint32_t len = old ? old->getLength() : 0;
+    if (len >= 128 && len <= sizeof(edid)) {
+        memcpy(edid, old->getBytesNoCopy(), len);
+        rn_monitor::containerId(edid, id);
+        rn_monitor::uuidText(id, text);
+        len = rn_monitor::addContainer(edid, len, sizeof(edid), id);
+    } else len = 0;
+    if (o) o->release();
+    if (!len) { setProperty("monitor-hid", "no place for a container ID in the EDID"); return; }
+    OSData *const e = OSData::withBytes(edid, len);
+    const bool ok = e && rn_monitor_start(this, text, edidInfo.name, static_cast<uint16_t>((edid[8] << 8) | edid[9]), static_cast<uint16_t>((edid[11] << 8) | edid[10]), value, max);
+    if (ok) setProperty("edid", e);
+    if (e) e->release();
+    setProperty("monitor-hid", ok ? text : "the HID device did not start");
+}
 
 // Sound of the audio endpoint 0 in the DisplayPort stream, modeLock held, with the link up. The order of Linux: dce_aud_hw_init, dce_aud_az_configure,
 // dce_aud_wall_dto_setup, afmt3_se_audio_setup, dce_aud_az_enable, enc1_se_dp_audio_enable, afmt3_audio_mute_control. The picture's registers are not
@@ -7216,6 +7250,8 @@ bool RedNaviProbe::start(IOService *provider) {
     powerStart();
     trace("start: memory clock");
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
+    trace("start: monitor");
+    monitorStart();
     trace("start: register service");
     registerService();
     trace("start: done");
