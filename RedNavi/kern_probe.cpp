@@ -671,7 +671,7 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
         opt("rednavi_ladder32") == 5 && opt("rednavi_dp_switch") == 3 &&
         opt("rednavi_fb") == 1 && opt("rednavi_gfx_queue") == 1 &&
         opt("rednavi_sdma_test") == 1 && opt("rednavi_gfx_cg") == 1 &&
-        !opt("rednavi_accel2") && !opt("rednavi_dcn_replay") && !opt("rednavi_dmub_load");
+        rn_trial_accel_ok(bootDefaults) && !opt("rednavi_dcn_replay") && !opt("rednavi_dmub_load");
 #endif
     const bool display = trialDP || (verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1);
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));

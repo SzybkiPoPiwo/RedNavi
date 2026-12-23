@@ -50,6 +50,13 @@ static class RedNaviDisplayMachine *gMachine;   // the display machine the famil
 static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
 static bool gDefaults;       // kRNDefaultsKey of the PCI device, read in probe()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
+// rednavi_fb as this kext sees it. Boot-arg rednavi_accel2_nodisplay=1: the accelerator behaves as on a card without a display (it attaches only after the probe has registered and publishes
+// no display pipe) although RedNaviProbe and RedNaviFB drive one. Copyright (c) 2026 Mateusz Bierowiec (@SzybkiPoPiwo)
+static bool fbArgOf(uint32_t *value) {
+    uint32_t nodisplay = 0;
+    if (bootArg("rednavi_accel2_nodisplay", &nodisplay, sizeof(nodisplay)) && nodisplay == 1) { *value = 0; return true; }
+    return bootArg("rednavi_fb", value, sizeof(*value));
+}
 static IOLock *gUpLock;
 static bool gStarted, gUpDone, gRegistered, gBusyHeld;   // start() finished / the bring-up was scheduled / service registered / provider busy held
 static void rnMaybeBringUp();
@@ -762,13 +769,15 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
         return nullptr;
     }
     if (arg == 0) return nullptr;
+    uint32_t trial = 0;
+    if (bootArg("rednavi_trialdp", &trial, sizeof(trial)) && trial == 1 && !rn_trial_accel_ok(gDefaults)) return nullptr;     // a mistyped set of boot-args leaves the accelerator off
     gStage = arg;
     // A card with no display here (rednavi_fb not 1) is attached only after the probe has brought it up and registered. On the RX 7600 (2026-11-22) this kext being attached
     // during the bring-up was enough to break the probe's graphics ring (gfx-test ok 0, MES graphics queue at step 4); the same boot with this kext loaded but its probe
     // refused gave ok 1 and step 7, and the wait in start() did not help. Until the probe is registered this refuses, and a thread call re-runs the matching of the PCI device
     // once it is. A card that drives the display keeps the early attach: WindowServer decides in its first seconds whether Metal can composite.
     uint32_t fb = 0;
-    bootArg("rednavi_fb", &fb, sizeof(fb));
+    fbArgOf(&fb);
     if (!fb) {
         OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
         IOService *probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
@@ -792,7 +801,7 @@ static void rnPublishCaps(IOService *a) {
     // A card that drives no display here (no boot-arg rednavi_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
     // accelerator that does, and there is no framebuffer, scanout or timing behind it on such a card (the first run on a Navi 33 froze when the desktop appeared).
     uint32_t fbArg = 0;
-    bootArg("rednavi_fb", &fbArg, sizeof(fbArg));
+    fbArgOf(&fbArg);
     if (fbArg != 1) { rnNote("no rednavi_fb=1: no display pipe capabilities published (headless card)"); return; }
     OSDictionary *caps = OSDictionary::withCapacity(2);
     if (caps) {
@@ -887,7 +896,7 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
 
 static bool rnHeadless() {
     uint32_t fbArg = 0;
-    bootArg("rednavi_fb", &fbArg, sizeof(fbArg));
+    fbArgOf(&fbArg);
     return fbArg != 1;
 }
 

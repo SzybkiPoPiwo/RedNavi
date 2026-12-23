@@ -57,4 +57,14 @@ static inline bool rn_boot_arg(bool defaults, const char *name, void *value, int
     return false;
 }
 
+// Local RX 7700 XT experiment (rednavi_trialdp=1). Copyright (c) 2026 Mateusz Bierowiec (@SzybkiPoPiwo)
+// Which accelerator settings may go with the DisplayPort trial: none (rednavi_accel2 absent or 0), or the private stage: rednavi_accel2=2, which the accelerator never registers, so
+// neither WindowServer nor any other Metal client finds it, together with rednavi_accel2_nodisplay=1. RedNaviProbe and RedNaviAccel2 both ask this, so they cannot disagree.
+static inline bool rn_trial_accel_ok(bool defaults) {
+    uint32_t accel = 0, nodisplay = 0;
+    rn_boot_arg(defaults, "rednavi_accel2", &accel, sizeof(accel));
+    rn_boot_arg(defaults, "rednavi_accel2_nodisplay", &nodisplay, sizeof(nodisplay));
+    return accel == 0 || (accel == 2 && nodisplay == 1);
+}
+
 #endif

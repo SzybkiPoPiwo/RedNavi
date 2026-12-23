@@ -38,6 +38,12 @@ int main() {
     given.clear();
     char text[32] = "x";
     check("a string boot-arg has no default", !rn_boot_arg(true, "rednavi_mode", text, sizeof(text)) && text[0] == 'x');
+    const auto trial = [&](std::map<std::string, uint32_t> set) { given = set; const bool ok = rn_trial_accel_ok(false); given.clear(); return ok; };
+    check("the trial runs without the accelerator", trial({}) && trial({{"rednavi_accel2", 0}}));
+    check("the trial takes the private stage", trial({{"rednavi_accel2", 2}, {"rednavi_accel2_nodisplay", 1}}));
+    check("the trial refuses stage 2 with a display", !trial({{"rednavi_accel2", 2}}) && !trial({{"rednavi_accel2", 2}, {"rednavi_accel2_nodisplay", 0}}));
+    check("the trial refuses a registered accelerator", !trial({{"rednavi_accel2", 3}}) && !trial({{"rednavi_accel2", 3}, {"rednavi_accel2_nodisplay", 1}}));
+    check("the trial refuses stage 1", !trial({{"rednavi_accel2", 1}, {"rednavi_accel2_nodisplay", 1}}));
     for (const auto &a : kRNBootDefaults)
         for (const auto &b : kRNBootDefaults)
             if (&a != &b && !strcmp(a.name, b.name)) check(a.name, false);
