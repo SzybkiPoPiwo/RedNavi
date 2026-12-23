@@ -121,6 +121,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_ladder32` | RX 7700 XT only: 1 to 5, the same for that card ([NAVI32_7700XT_LADDER.md](NAVI32_7700XT_LADDER.md)). |
 | `rednavi_trialdp` | RX 7700 XT 1458:2414 only, local experiment: rung 5 takes over a lit 3440x1440 60 Hz DisplayPort picture. |
 | `rednavi_accel2_nodisplay` | 1: the accelerator acts as on a card without a display. With `rednavi_trialdp=1` the accelerator runs only with this and `rednavi_accel2=2`. |
+| `rednavi_scanout_high` | 1: with `rednavi_trialdp=1` only, surfaces 1 and 2 go to VRAM `0x0D000000` when three do not fit below the cursor image, and the CPU-visible pool shrinks by 38 MB. |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
 
 ## The older DisplayPort path

@@ -104,6 +104,7 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "rn_boot_args.h"
+#include "rn_scanout_layout.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -181,9 +182,6 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNMp0C2pmsg70        0x086
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
-#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000), the CPU-visible pool starts behind it
-#define kRNCursorVramSize     0x10000ull
-#define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
 #define kRNPspBufSize         (1u << 20)
 #define kRNHwIdMp1            1
 #define kRNHwIdMmhub          34
@@ -353,7 +351,8 @@ class RedNaviProbe : public IOService {
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
-    uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint64_t scanoutOff(uint32_t surface) const { return rn_scanout_offset(surface, scanoutStride(), scanoutHigh); }
+    bool scanoutHigh {false};                      // rednavi_scanout_high=1 in the DisplayPort trial: the pool left room for surfaces 1 and 2 above the kernel tables (rn_scanout_layout.h)
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
     int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
@@ -2498,6 +2497,12 @@ void RedNaviProbe::publishFramebuffer() {
         cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         if (cursorMap) setProperty("cursor-hw", kOSBooleanTrue);
         else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
+    }
+    if (scanoutHigh) {                                                          // what the layout came to, for the test report
+        static const char *const names[] = {"surfaces", "off0", "off1", "off2", "stride"};
+        const uint32_t n = scanoutSurfaces();
+        const uint32_t v[] = {n, static_cast<uint32_t>(scanoutOff(0)), n > 1 ? static_cast<uint32_t>(scanoutOff(1)) : 0, n > 2 ? static_cast<uint32_t>(scanoutOff(2)) : 0, static_cast<uint32_t>(scanoutStride())};
+        rnPublish(this, "scanout-layout", names, v, 5);
     }
     fbReady = true;
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
@@ -5078,13 +5083,13 @@ int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
 }
 
 // Surface 0 is the desktop's: RedNaviFB hands it to WindowServer, which keeps drawing into it. A program that presents uses the others (so that the desktop does not flash into its
-// frames) and the display goes back to surface 0 when it leaves. They are packed, one MB-aligned surface after the other, in the 34 MB between the scanout and the CPU-visible pool.
+// frames) and the display goes back to surface 0 when it leaves. They are packed, one MB-aligned surface after the other, in the 34 MB between the scanout and the CPU-visible pool,
+// or, in the DisplayPort trial with rednavi_scanout_high=1, surfaces 1 and 2 above the kernel tables (rn_scanout_layout.h).
 uint64_t RedNaviProbe::scanoutStride() const {
-    return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
+    return rn_scanout_stride(selPitch, selMode.vactive);
 }
 uint32_t RedNaviProbe::scanoutSurfaces() const {
-    const uint64_t n = 0x02200000ull / scanoutStride();
-    return n > 3 ? 3 : static_cast<uint32_t>(n);
+    return rn_scanout_surfaces(scanoutStride(), scanoutHigh);
 }
 
 // A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
@@ -5380,8 +5385,10 @@ void RedNaviProbe::sdmaTest() {
         const uint64_t devBase = kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096;
         if (devTop > devBase) devPool.init(devBase, devTop - devBase);
         if (apLen >= 0x10000000ull) {
-            visPool.init(kRNCursorVramOff + kRNCursorVramSize, 0x0C000000ull - (kRNCursorVramOff + kRNCursorVramSize));
-            visPool.add(0x0D000000ull, 0x10000000ull - 0x0D000000ull);
+            uint32_t high = 0;
+            scanoutHigh = trialDP && bootArg("rednavi_scanout_high", &high, sizeof(high)) && high == 1;   // before any buffer exists; the mode is not known yet
+            visPool.init(kRNCursorVramOff + kRNCursorVramSize, kRNKernelVramOff - (kRNCursorVramOff + kRNCursorVramSize));
+            visPool.add(rn_vis_pool_high_start(scanoutHigh), kRNApertureEnd - rn_vis_pool_high_start(scanoutHigh));
         }
         IOLog("RedNavi: VRAM allocator: %llu MB device-local, %llu MB CPU-visible\n", (uint64_t)(devPool.totalPages >> 8), (uint64_t)(visPool.totalPages >> 8));
     }
