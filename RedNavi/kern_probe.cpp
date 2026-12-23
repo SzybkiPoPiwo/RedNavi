@@ -88,6 +88,7 @@
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "edid.h"
+#include "rn_ddc.h"
 #include "mode_regs.h"
 #include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -564,6 +565,12 @@ private:
     friend bool rn_audio_display_live();
     friend rn_audio::Sink rn_audio_display_sink();
     friend bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write);
+    // DDC/CI: brightness and volume of the monitor (properties ddc-set and ddc-get).
+    IOLock *ddcLock {nullptr};
+    bool ddcTransfer(uint32_t action, uint8_t *data, uint32_t len, uint32_t *got);
+    bool ddcWrite(const uint8_t *msg, uint32_t len, bool bytes);
+    IOReturn ddcSet(uint8_t vcp, uint16_t value);
+    IOReturn ddcGet(uint8_t vcp, uint16_t *value = nullptr, uint16_t *maximum = nullptr);
     bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
@@ -2216,6 +2223,16 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         setProperty("dp-dsc", static_cast<uint64_t>(v), 32);
         return kIOReturnSuccess;
     }
+    if (OSNumber *set = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("ddc-set")) : nullptr) {      // code << 16 | value
+        const uint32_t v = set->unsigned32BitValue();
+        if (v >> 24) return kIOReturnBadArgument;
+        const IOReturn rc = ddcSet(static_cast<uint8_t>(v >> 16), static_cast<uint16_t>(v));
+        return rc;
+    }
+    if (OSNumber *get = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("ddc-get")) : nullptr) {      // answer in the property ddc-XX
+        const uint32_t v = get->unsigned32BitValue();
+        return v > 0xff ? kIOReturnBadArgument : ddcGet(static_cast<uint8_t>(v));
+    }
     OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("dp-unlock")) : nullptr;
     if (!n || d->getCount() != 1) return kIOReturnUnsupported;
     dpUnlocked = n->unsigned32BitValue() == 1;
@@ -2485,6 +2502,89 @@ IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOServi
     me->dscSinkOff();
     if (locked) IOLockUnlock(me->modeLock);
     return kIOReturnSuccess;
+}
+
+// One I2C over AUX transaction with the monitor's DDC/CI address, asked again while the monitor defers. modeLock is held for each try only, so that
+// page flips do not wait for a slow monitor. Not during a mode change.
+bool RedNaviProbe::ddcTransfer(uint32_t action, uint8_t *data, uint32_t len, uint32_t *got) {
+    for (unsigned i = 0; i < 40; i++) {
+        uint32_t status = 0, reply = 0xff;
+        IOLockLock(modeLock);
+        const bool dp = dpActive && !liveSwitch;
+        const bool ok = dp && auxTransfer(dpNow().aux, action, 0x37, data, len, &status, &reply);
+        IOLockUnlock(modeLock);
+        if (!dp) return false;
+        const uint32_t count = (status >> 24) & 0x1fu;
+        if (ok) { if (got) *got = count ? count - 1 : 0; return true; }
+        if (action == 0x40 && reply == 8) { action = 0x60; len = 0; }        // Write_Status_Update
+        if (reply != 0xff && !(reply & 0xau)) return false;                  // the monitor refuses (NACK); 2 is an AUX defer, 8 an I2C defer
+        IOSleep(2);
+    }
+    return false;
+}
+
+// A whole message in one transaction, or a byte at a time for a monitor that takes only a part of it. A byte the monitor answers with an I2C defer is not
+// sent again, its state is asked for (Write_Status_Update).
+bool RedNaviProbe::ddcWrite(const uint8_t *msg, uint32_t len, bool bytes) {
+    bool sent = true;
+    const uint32_t step = bytes ? 1 : len;
+    for (uint32_t at = 0; at < len && sent; at += step) {
+        uint8_t part[8];                                                     // the answer comes back in it
+        memcpy(part, msg + at, step);
+        uint32_t taken = 0;
+        sent = ddcTransfer(0x40, part, step, &taken) && !(taken && part[0] < step);
+    }
+    uint8_t none = 0;
+    return ddcTransfer(0x00, &none, 0, nullptr) && sent;                     // the I2C stop, also after a refusal
+}
+
+// The codes user space may set: brightness, contrast, speaker volume, mute. Nothing that could leave the monitor without a picture (input, power).
+IOReturn RedNaviProbe::ddcSet(uint8_t vcp, uint16_t value) {
+    if (vcp != 0x10 && vcp != 0x12 && vcp != 0x62 && vcp != 0x8d) return kIOReturnBadArgument;
+    if (!modeLock || !ddcLock) return kIOReturnNotReady;
+    uint8_t msg[7];
+    const uint32_t len = rn_ddc::set(msg, vcp, value);
+    IOLockLock(ddcLock);
+    bool ok = false;
+    for (unsigned i = 0; i < 3 && !ok; i++) { ok = ddcWrite(msg, len, i & 1u); IOSleep(50); }     // DDC/CI: 50 ms until the next message
+    IOLockUnlock(ddcLock);
+    return ok ? kIOReturnSuccess : kIOReturnNotResponding;
+}
+
+IOReturn RedNaviProbe::ddcGet(uint8_t vcp, uint16_t *value, uint16_t *maximum) {
+    if (!modeLock || !ddcLock) return kIOReturnNotReady;
+    char key[16];
+    snprintf(key, sizeof(key), "ddc-%02x", vcp);
+    uint8_t msg[5], r[11] = {};
+    const uint32_t len = rn_ddc::get(msg, vcp);
+    uint16_t now = 0, max = 0;
+    bool ok = false;
+    uint32_t have = 0;
+    IOLockLock(ddcLock);
+    for (unsigned i = 0; i < 4 && !ok; i++) {
+        memset(r, 0, sizeof(r));
+        have = 0;
+        if (ddcWrite(msg, len, i & 1u)) {
+            IOSleep(50);
+            for (unsigned k = 0; k < 11 && have < 11; k++) {
+                uint32_t n = 0;
+                if (!ddcTransfer(0x50, r + have, 11 - have, &n)) break;
+                if (!n) IOSleep(2);
+                have += n < 11 - have ? n : 11 - have;
+            }
+            uint8_t none = 0;
+            ddcTransfer(0x10, &none, 0, nullptr);
+            ok = have == 11 && rn_ddc::reply(r, vcp, &now, &max);
+        }
+        IOSleep(50);
+    }
+    IOLockUnlock(ddcLock);
+    if (ok) setProperty(key, (static_cast<uint64_t>(max) << 16) | now, 32);                 // maximum << 16 | value
+    else removeProperty(key);
+    if (ok && value) *value = now;
+    if (ok && maximum) *maximum = max;
+    if (OSData *raw = OSData::withBytes(r, sizeof(r))) { setProperty("ddc-raw", raw); raw->release(); }
+    return ok ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 static RedNaviProbe *audioProbe;       // the display of kern_audio.cpp
@@ -6947,6 +7047,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: enter");
 
     modeLock = IOLockAlloc();
+    ddcLock = IOLockAlloc();
     audioProbe = this;
     powerNote = registerPrioritySleepWakeInterest(&RedNaviProbe::powerChange, this, nullptr);
     smuLock = IOLockAlloc();
@@ -7224,6 +7325,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 void RedNaviProbe::stop(IOService *provider) {
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
     if (audioProbe == this) audioProbe = nullptr;
+    if (ddcLock) { IOLockFree(ddcLock); ddcLock = nullptr; }
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (progressLock) IOLockLock(progressLock);
