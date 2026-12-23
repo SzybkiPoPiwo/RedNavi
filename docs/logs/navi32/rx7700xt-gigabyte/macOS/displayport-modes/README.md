@@ -23,3 +23,7 @@ One GPU hang happened the same evening, about ten seconds after an automatic swi
 ## Sound
 
 `sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
+
+## Brightness
+
+`brightness.txt`: the HID device macOS uses, and the values the monitor answered over DDC/CI.
