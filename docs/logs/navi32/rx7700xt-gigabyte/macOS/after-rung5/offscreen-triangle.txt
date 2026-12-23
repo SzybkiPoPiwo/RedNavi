@@ -1,0 +1,5 @@
+RX 7700 XT | Rung 5 | RADV offscreen | RGBA8 | diagonal excluded
+1920x1080 PASS checked=2067604 bad=0 {'socket_power_w': 62, 'board_power_w': 78, 'temp_mem_c': 82, 'temp_hotspot_c': 75, 'fan_rpm': 0}
+2560x1440 PASS checked=3678404 bad=0 {'socket_power_w': 61, 'board_power_w': 78, 'temp_mem_c': 82, 'temp_hotspot_c': 75, 'fan_rpm': 0}
+3440x1440 PASS checked=4943844 bad=0 {'socket_power_w': 61, 'board_power_w': 78, 'temp_mem_c': 82, 'temp_hotspot_c': 75, 'fan_rpm': 0}
+3840x2160 PASS checked=8282404 bad=0 {'socket_power_w': 61, 'board_power_w': 78, 'temp_mem_c': 82, 'temp_hotspot_c': 75, 'fan_rpm': 0}
