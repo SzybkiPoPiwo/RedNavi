@@ -175,6 +175,13 @@ static _Atomic long g_proc_buf_bytes;
 // WindowServer keeps the memory behaviour of before (Private buffers and heaps in host memory or visible VRAM, Shared as the storage mode, the old size answers) until the
 // VRAM placement has been proven with apps: it is the process whose crash takes the desktop down.
 static BOOL rn_is_ws(void) { static int v = -1; if (v < 0) v = !strcmp(getprogname(), "WindowServer"); return v; }
+// Do Shared buffers of this process stay in host memory? Yes in the graphics process of Chromium and of what is built on it (Brave, VS Code, Discord): it reads pixels back through
+// them, and the CPU reads VRAM uncached. 50x50 pixels took 8 ms (RX 7700 XT), and a page that reads 110 small canvases stood still for a second. RN_SHARED_HOST=1 or 0 overrides.
+static BOOL rn_shared_host(void) {
+    static BOOL v; static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *e = getenv("RN_SHARED_HOST"); v = e ? e[0] != '0' : [NSProcessInfo.processInfo.arguments containsObject:@"--type=gpu-process"]; });
+    return v;
+}
 static __thread BOOL rn_force_host_;                 // newBufferWithBytesNoCopy: the buffer is made in host memory, which the caller's memory is copied into and out of
 // Large Managed buffers go to VRAM (not in WindowServer); the file /Users/Shared/rednavi-managedhost keeps them in host memory as before.
 static BOOL rn_managed_vram(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-managedhost", F_OK) != 0; return v; }
@@ -258,7 +265,7 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
             else if (sm == MTLResourceStorageModeManaged && want <= (2u << 20) && msd && !rn_force_host_ && !rn_is_ws() && (b = rn_vk_buffer_create_device(vk, want))) managedDev_ = YES;
             // A Shared buffer up to 16 MB goes there too (not in WindowServer): kernels read it at VRAM latency instead of over PCIe. MPS keeps convolution weights in Shared
             // buffers, and a convolution's few waves wait on each of their loads (Geekbench's ML workloads). The CPU writes it through the BAR and reads it uncached.
-            else if (sm == MTLResourceStorageModeShared && want <= (16u << 20) && !rn_force_host_ && !rn_is_ws() && !getenv("RN_SHARED_HOST")) b = rn_vk_buffer_create_vram(vk, want);
+            else if (sm == MTLResourceStorageModeShared && want <= (16u << 20) && !rn_force_host_ && !rn_is_ws() && !rn_shared_host()) b = rn_vk_buffer_create_vram(vk, want);
             // A larger Private buffer goes to VRAM the CPU cannot map (contents is NULL, as Metal defines it for Private). Shared and Managed buffers stay in host memory.
             if (!b && sm == MTLResourceStorageModePrivate && !rn_force_host_ && !rn_is_ws()) {
                 b = rn_vk_buffer_create_device(vk, want);
