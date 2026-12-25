@@ -47,6 +47,14 @@ int main() {
     CHECK(refused("50:20 65:28 75:38 85:55 101:100"));
     { limits x = hi; x.features = kFeatureCurve; CHECK(parse("50:20 65:28 75:38 85:55 95:100 zero=0", c) && curveWrong(c, lo, x)); }
 
+    // The boot-arg form
+    const auto boots = [](const char *s, std::string &out) { char b[kBootTextBytes] = {}; strncpy(b, s, sizeof(b) - 1); const bool ok = bootText(b); out = b; return ok; };
+    std::string text;
+    CHECK(boots("50:25,65:35,75:45,85:60,95:100,zero=0", text) && text == "50:25 65:35 75:45 85:60 95:100 zero=0" && parse(text.c_str(), c) && c.zeroRpm == 0 && !curveWrong(c, lo, hi));
+    CHECK(boots("50:25,65:35,75:45,85:60,95:100", text) && boots("100:100,100:100,100:100,100:100,100:100,zero=0", text) && text.size() == 46);
+    for (const char *bad : {"", "1", "\x01", "read", "factory", ",", "50:25", "50:25,65:35,75:45,85:60", "50:25,65:35,75:45,85:60,95:100,", "50:25 65:35,75:45,85:60,95:100", "50:25,,65:35,75:45,85:60,95:100",
+                            "50:25,65:35,75:45,85:60,95:100,zero=0,99:100,99:100,99:100,99:100,99:100,99:100"}) CHECK(!boots(bad, text));
+
     // Only the fan is named, and everything else is what the card had.
     table boot;
     for (size_t i = 0; i < sizeof(boot); i++) reinterpret_cast<uint8_t *>(&boot)[i] = static_cast<uint8_t>(i * 7 + 3);

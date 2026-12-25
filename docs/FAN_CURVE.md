@@ -1,7 +1,7 @@
 # Fan curve
 
 The firmware of the card (SMU) runs the fan by itself: with its factory rules, or with a curve of five points that the driver hands over in the overdrive table. The curve then runs
-in the firmware, so the fan keeps following the temperature whatever the driver does. Nothing is changed at the start of the machine; without a command the factory rules stay.
+in the firmware, so the fan keeps following the temperature whatever the driver does. Without the boot-arg and without a command the factory rules stay.
 
 ```
 clang -O2 -Wall tools/rn_fan.c -framework IOKit -framework CoreFoundation -o rn_fan
@@ -11,6 +11,15 @@ sudo ./rn_fan factory
 ```
 
 A point is the hotspot temperature in C and the fan speed in percent. `zero=0` at the end keeps the fan from stopping on an idle card, where the firmware allows that.
+
+For every start of the machine, the same curve as a boot-arg, with commas instead of spaces:
+
+```
+rednavi_fan=50:25,65:35,75:45,85:60,95:100,zero=0
+```
+
+The driver sends it before macOS gets the framebuffer, so that the short flash that a table can cause falls on the boot screen. The property `fan-boot` says what became of it. A command
+from user space replaces the curve until the next start.
 
 What the driver checks before it sends anything (`RedNavi/rn_fan.h`, host test `tests/host/fan_test.cpp`):
 
@@ -30,4 +39,8 @@ Layouts, offsets and the order of the messages follow Linux 6.17 (`smu13_driver_
 
 Status, RX 7700 XT (SMU 13.0.10), 3440x1440 at 240 Hz: the card gives its limits, takes a curve and follows it (45:30 60:45 72:60 80:75 90:100: 1750 rpm at 59 C, 1540 rpm at
 55 C). In that run, without the clock limits given again, the picture flickered with what looked like artefacts until the restart, and the graphics clock was read at 2767 MHz on an almost
-idle card. That the table drops the soft limits is the likely cause and not proven: the memory clock was not recorded. The version with the limits has not run on hardware yet.
+idle card. With the limits given again (2026-12-26) the picture flashes once when a table is sent and stays good after it. The memory clock was read 20 ms after the table each time:
+below its 2238 MHz (2052 to 2211 MHz), and back at 2238 MHz within five seconds. That the table drops the soft limits fits both runs; it was not recorded in the first one.
+
+Geekbench 7 (Metal) with 50:25 65:35 75:45 85:60 95:100 zero=0: at most 65 C hotspot and 976 rpm, from 57 C at the start; with the factory rules 85 C and 939 rpm, from 77 C.
+The boot-arg has not run on hardware yet.

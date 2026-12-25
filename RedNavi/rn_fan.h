@@ -123,6 +123,17 @@ inline bool parse(const char *s, curve &c) {
     return !*s;
 }
 
+// The same from a boot-arg, where a space would end the value: "50:25,65:35,75:45,85:60,95:100,zero=0". The commas become spaces; false when it is not a curve then.
+constexpr uint32_t kBootTextBytes = 64;                // the longest curve has 46 characters, so one that the kernel cut to this size is never a valid one
+inline bool bootText(char *s) {
+    for (char *p = s; *p; p++) {
+        if (*p == ' ') return false;
+        if (*p == ',') *p = ' ';
+    }
+    curve c;
+    return parse(s, c);
+}
+
 }
 
 #endif
