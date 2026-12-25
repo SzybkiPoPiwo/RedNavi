@@ -449,7 +449,9 @@ private:
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry, the memory clock and the idle graphics clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0};
     bool uclkAuto {false}, uclkLocked {false};
+    uint32_t uclkFloorMhz {0}, uclkPinMhz {0}, gfxPinMhz {0};   // the soft limits the SMU was given and that hold until the next one, for clocksAgain; 0: none
     void uclkApply(bool lock);
+    int clocksAgain();
     void powerStart();
     void powerStep();
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
@@ -469,10 +471,13 @@ private:
     bool idleClock(uint32_t mhz);
     void idleEnd();
     void idlePublish(const char *state);
-    // The firmware's fan curve, changed from user space while the machine runs (setProperties "fan", root only; rn_fan.h). Nothing here is done at the start. Not run on hardware yet.
+    // The firmware's fan curve, changed from user space while the machine runs (setProperties "fan", root only; rn_fan.h). Nothing here is done at the start.
     rn_fan::table fanBoot {};               // the overdrive table before the first change; with smuLock, as everything below
     rn_fan::limits fanLow {}, fanHigh {};
     bool fanKnown {false}, fanChanged {false}, fanZeroChanged {false};
+    int fanClocksRc {0};                    // clocksAgain after the last table
+    uint32_t fanUclk[3] {};                 // the memory clock before the last table, right after it, and with the limits given again
+    uint32_t fanUclkNow();
     int fanTableRead(rn_fan::table &t);
     int fanTableSend(const rn_fan::table &t);
     int fanLearn(const char **why);
@@ -1429,6 +1434,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
             int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
             IOLog("RedNavi: SMU gfxclk %u MHz: soft max rc %d, soft min rc %d, response 0x%x\n", gfxclk, rc1, rc2, resp);
+            gfxPinMhz = gfxclk;
             rnPublishOne(out, "gfxclk_request_mhz", gfxclk);
             rnPublishOne(out, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
             rnPublishOne(out, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
@@ -1443,6 +1449,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (2u << 16) | uclk, &result, &resp, 1000000);
             int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | uclk, &result, &resp, 1000000);
             IOLog("RedNavi: SMU uclk %u MHz: soft max rc %d, soft min rc %d, response 0x%x\n", uclk, rc1, rc2, resp);
+            uclkPinMhz = uclkFloorMhz = uclk;
             rnPublishOne(out, "uclk_request_mhz", uclk);
             rnPublishOne(out, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
             rnPublishOne(out, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
@@ -1462,6 +1469,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
                         uint32_t result = 0;
                         int mrc = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
                         IOLog("RedNavi: SMU uclk floor %u MHz (DPM %u/%u): soft min rc %d, response 0x%x\n", mhz, n - 1, n, mrc, resp);
+                        if (mrc == 0) uclkFloorMhz = mhz;
                         uint32_t low = 0;
                         if (mrc == 0 && uclkLock != 1 && rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, 2u << 16, &low, &resp, 1000000) == 0) {
                             uclkTopMhz = mhz; uclkLowMhz = low & 0x7fffffffu; uclkLocked = true;
@@ -3707,7 +3715,7 @@ void RedNaviProbe::uclkApply(bool lock) {
     uint32_t result = 0, resp = 0;
     const uint32_t mhz = lock ? uclkTopMhz : uclkLowMhz;
     const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
-    if (rc == 0) uclkLocked = lock;
+    if (rc == 0) { uclkLocked = lock; uclkFloorMhz = mhz; }
     IOLockUnlock(smuLock);
     IOLog("RedNavi: SMU uclk soft min %u MHz: rc %d, response 0x%x\n", mhz, rc, resp);
     setProperty("uclk-locked", uclkLocked ? 1ull : 0ull, 32);
@@ -6942,12 +6950,44 @@ int RedNaviProbe::fanTableRead(rn_fan::table &t) {
     return rc;
 }
 
+uint32_t RedNaviProbe::fanUclkNow() {
+    rn_smu13_metrics m;
+    return rn_smu13_read_metrics(&gpu, kSmuTableVram, &m) ? 0 : m.uclkPostDs;
+}
+
+// The soft limits of the clocks once more, with smuLock held. Linux does this after every overdrive table (AMD_PP_TASK_READJUST_POWER_STATE in amdgpu_pm.c). The memory clock comes
+// first: with it free the picture flickers at high refresh rates (rnUclkMayChange).
+int RedNaviProbe::clocksAgain() {
+    int first = 0;
+    const auto limit = [&](uint32_t msg, uint32_t clock, uint32_t mhz) {
+        if (!mhz || first == -ETIMEDOUT) return;                           // an SMU that does not answer is left alone
+        int rc = -EIO;
+        for (int i = 0; i < 3 && rc && rc != -ETIMEDOUT; i++) {
+            uint32_t result = 0, resp = 0;
+            rc = rn_smu13_send(&gpu, msg, (clock << 16) | mhz, &result, &resp, 100000);
+        }
+        if (rc && (!first || rc == -ETIMEDOUT)) first = rc;
+    };
+    limit(PPSMC_MSG_SetSoftMinByFreq, 2, uclkFloorMhz);
+    limit(PPSMC_MSG_SetSoftMaxByFreq, 2, uclkPinMhz);
+    limit(PPSMC_MSG_SetSoftMaxByFreq, 0, gfxPinMhz ? gfxPinMhz : idleCapped ? idleMhz : 0);
+    limit(PPSMC_MSG_SetSoftMinByFreq, 0, gfxPinMhz);
+    return first;
+}
+
+// The table, and right after it the limits of the clocks.
 int RedNaviProbe::fanTableSend(const rn_fan::table &t) {
+    fanUclk[0] = fanUclkNow();
     const uint32_t *w = reinterpret_cast<const uint32_t *>(&t);
     for (uint32_t i = 0; i < sizeof(t) / 4; i++) rn_vram_wr32(&gpu, kSmuTableVram + i * 4, w[i]);
     for (uint32_t i = 0; i < sizeof(t) / 4; i++) if (rn_vram_rd32(&gpu, kSmuTableVram + i * 4) != w[i]) return -EIO;      // never hand the SMU a table that is not there
     rn_hdp_flush(&gpu);
-    return rn_smu13_send(&gpu, PPSMC_MSG_TransferTableDram2Smu, rn_fan::kTableOverdrive, nullptr, nullptr, 100000);
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_TransferTableDram2Smu, rn_fan::kTableOverdrive, nullptr, nullptr, 100000);
+    if (rc == -ETIMEDOUT) return rc;
+    fanUclk[1] = fanUclkNow();
+    fanClocksRc = clocksAgain();
+    if (fanClocksRc != -ETIMEDOUT) { IOSleep(20); fanUclk[2] = fanUclkNow(); }
+    return rc ? rc : fanClocksRc;
 }
 
 // The table as the card has it and the limits from its power table. Only the limits are kept: the power table also names the board (serial number), so its copy is cleared.
@@ -6992,7 +7032,7 @@ IOReturn RedNaviProbe::fanCommand(const char *what) {
             fanZeroChanged = !factory && (fanZeroChanged || c.zeroRpm >= 0);
             rc = fanTableRead(now);
         }
-        if (rc) { state = "the SMU refuses the table"; ret = kIOReturnIOError; }
+        if (rc) { state = fanClocksRc ? "the SMU refuses the clock limits after the table" : "the SMU refuses the table"; ret = kIOReturnIOError; }
         else if (!rn_fan::taken(t, now)) { state = "the card did not take it, factory rules"; ret = kIOReturnUnsupported; }
         else state = factory ? "factory" : "curve";
         if (ret != kIOReturnSuccess && !factory && rc != -ETIMEDOUT && fanTableSend(rn_fan::factory(fanBoot, fanZeroChanged || c.zeroRpm >= 0)) == 0) fanChanged = fanZeroChanged = false;
@@ -7023,6 +7063,10 @@ void RedNaviProbe::fanPublish(const char *state, int rc, const rn_fan::table &no
     if (!out) return;
     if (OSString *s = OSString::withCString(state)) { out->setObject("state", s); s->release(); }
     rnPublishOne(out, "rc", static_cast<uint32_t>(rc));
+    rnPublishOne(out, "clocks_rc", static_cast<uint32_t>(fanClocksRc));
+    rnPublishOne(out, "uclk_before_mhz", fanUclk[0]);
+    rnPublishOne(out, "uclk_table_mhz", fanUclk[1]);
+    rnPublishOne(out, "uclk_limits_mhz", fanUclk[2]);
     if (fanKnown) {
         char text[96];
         size_t at = 0;
