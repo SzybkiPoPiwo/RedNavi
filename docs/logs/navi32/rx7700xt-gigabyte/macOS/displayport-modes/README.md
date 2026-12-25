@@ -20,16 +20,10 @@ The runs were made with this work on top of commit `bc166c9`. The branch as it i
 
 One GPU hang happened the same evening, about ten seconds after an automatic switch to 240 Hz with DSC that followed the login directly: WindowServer waited for the GPU and was restarted by the watchdog until the machine was restarted. A switch by hand about two and a half minutes after the login did not hang. The cause is not known.
 
-## The automatic switch right after the login, again (2026-12-24)
+## Sound
 
-The four DSC commits on top of `1e56907`, which has the lock around the index and data registers (#54). RedNaviFB, RedNaviAccel2 and the Metal plug-in were newer than on the evening of the hang too. Five restarts in a row, each the same way: start with `rednavi_accel2_delay=30`, WindowServer restarted by hand once the accelerator is registered, login, and 8 seconds after the Dock a script switches from 60 Hz to 3440x1440@240 with DSC at 10 bits per colour.
+`sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
 
-| Restart | Switch | Checked | Video started | Result |
-|---|---|---|---|---|
-| 1 | 00:19:02 | 00:22:05 | at the first start | 240 Hz, the same WindowServer |
-| 2 | 00:26:00 | 00:29:08 | at the first start | 240 Hz, the same WindowServer |
-| 3 | 00:31:27 | 00:34:34 | at the first start | 240 Hz, the same WindowServer |
-| 4 | 00:36:16 | 00:39:24 | at the first start | 240 Hz, the same WindowServer |
-| 5 | 00:41:48 | 00:44:56 | at the first start | 240 Hz, the same WindowServer |
+## Brightness
 
-No hang and no crash report. The hang had been seen once, and more than the lock changed in between, so this does not prove what caused it.
+`brightness.txt`: the HID device macOS uses, and the values the monitor answered over DDC/CI.
