@@ -37,3 +37,7 @@ No hang and no crash report. The hang had been seen once, and more than the lock
 ## Brightness
 
 `brightness.txt`: the HID device macOS uses, and the values the monitor answered over DDC/CI.
+
+## Sound
+
+`sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
