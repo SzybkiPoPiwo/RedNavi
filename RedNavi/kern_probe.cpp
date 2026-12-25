@@ -88,6 +88,7 @@
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "edid.h"
+#include "rn_gfx_idle.h"
 #include "mode_regs.h"
 #include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -441,7 +442,7 @@ private:
     // It is the only sender of SMU messages once the card is up.
     IOTimerEventSource *powerTimer {nullptr};
     bool smuEnabled {false};
-    IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
+    IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry, the memory clock and the idle graphics clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0};
     bool uclkAuto {false}, uclkLocked {false};
     void uclkApply(bool lock);
@@ -450,6 +451,21 @@ private:
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
+    // rednavi_gfx_idle=<MHz>: the graphics clock is held down while the card has nothing to do (rn_gfx_idle.h decides, idleClock tells the SMU). Not run on hardware yet.
+    static constexpr uint32_t kIdleNoLimit = 0xffff;   // what Linux sends as the soft maximum of the 'auto' level (smu_v13_0_set_soft_freq_limited_range)
+    IOTimerEventSource *idleTimer {nullptr};
+    rn_idle::governor idleGov {};
+    uint32_t idleMhz {0}, idleTopMhz {0}, idleRefused {0}, idleLowered {0}, idleRaised {0};
+    int idleRc {0};
+    uint64_t idleBusyNs {0}, idleAtNs {0}, idleKey {0};
+    bool idleCapped {false};                // the SMU has the low clock; with smuLock
+    volatile bool idleOver {false};
+    void idleStart();
+    void idleStep();
+    bool idleClock(uint32_t mhz);
+    void idleEnd();
+    void idlePublish(const char *state);
+    uint64_t unfinishedWork();
     void hpdStep();
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
     volatile uint32_t msiCount {0};
@@ -2449,6 +2465,7 @@ void RedNaviProbe::dscPublish() {
 IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOService *, void *, vm_size_t) {
     if (message != kIOMessageSystemWillPowerOff && message != kIOMessageSystemWillRestart) return kIOReturnUnsupported;
     RedNaviProbe *const me = static_cast<RedNaviProbe *>(target);
+    me->idleEnd();
     uint32_t b2 = 0;
     if (!me->modeLock || !me->dscSink || !me->ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnSuccess;
     bool locked = false;
@@ -4648,6 +4665,15 @@ class IOAccelRedNaviClient : public IOUserClient {
     bool idle() const {
         return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)) && (!vcnSeqSubmitted || reached(vcnSeqSubmitted)));
     }
+    // The jobs of the compute and the graphics queue that are not finished, as a number that changes when one of them finishes or another is submitted; 0: none. Without the
+    // VCN: its queue does not need the graphics clock, and a job that hangs there stays until the next boot.
+    uint64_t unfinished() const {
+        if (fenceIdx < 0) return 0;
+        uint64_t key = 0;
+        if (seqSubmitted && !reached(seqSubmitted)) key = (static_cast<uint64_t>(seqSubmitted) << 32 | fenceWord(0)) + 1;
+        if (gfxSeqSubmitted && !reached(gfxSeqSubmitted)) key = key * 1000003 + (static_cast<uint64_t>(gfxSeqSubmitted) << 32 | fenceWord(1)) + 1;
+        return key;
+    }
     // Compute numbers have 31 bits; graphics and VCN numbers 30 (their top two bits name the queue). A fence that never got a number of its
     // queue (0) must not count as ahead of the first one: with a 31-bit compare, 0 passed for 0xc0000001.
     static bool seqDone(uint32_t fenceValue, uint32_t seq) {
@@ -6517,6 +6543,121 @@ void RedNaviProbe::powerStep() {
     powerTimer->setTimeoutMS(1000);
 }
 
+// Without rednavi_gfx_idle nothing here runs. The clock is only ever limited from above, so the SMU still goes lower by itself where it can. Before the first limit the card is
+// asked to take the message that lifts it: a card that refuses that one is left alone.
+void RedNaviProbe::idleStart() {
+    uint32_t mhz = 0, pinned = 0;
+    if (!smuEnabled || !smuLock || !queueLock || idleTimer || !bootArg("rednavi_gfx_idle", &mhz, sizeof(mhz)) || mhz == 0) return;
+    if (mhz < rn_idle::kMinMhz || mhz > rn_idle::kMaxMhz) { idlePublish("off: 500 to 2000 MHz"); return; }
+    if ((bootArg("rednavi_gfxclk", &pinned, sizeof(pinned)) && pinned) || getProperty("rednavi_gfxclk")) { idlePublish("off: rednavi_gfxclk fixes the clock"); return; }
+    IOWorkLoop *wl = getWorkLoop();
+    if (!wl) return;
+    uint32_t count = 0, top = 0, resp = 0;
+    IOLockLock(smuLock);
+    int rc = rn_smu13_send(&gpu, PPSMC_MSG_GetDpmFreqByIndex, 0xff, &count, &resp, 1000000);       // PPCLK_GFX is 0
+    count &= 0x7fffffffu;
+    if (rc == 0 && count > 0 && count <= 16) rc = rn_smu13_send(&gpu, PPSMC_MSG_GetDpmFreqByIndex, count - 1, &top, &resp, 1000000);
+    top &= 0x7fffffffu;
+    IOLockUnlock(smuLock);
+    if (rc || top <= mhz || top > 4000) { idleRc = rc; idleTopMhz = top; idlePublish("off: top clock not known"); return; }
+    idleMhz = mhz;
+    idleTopMhz = top;
+    if (!idleClock(kIdleNoLimit)) { idlePublish("off: the limit cannot be lifted"); return; }
+    rn_idle::init(idleGov, mhz, top);
+    idleAtNs = 0;
+    idleTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
+        if (self) self->idleStep();
+    });
+    if (!idleTimer) return;
+    if (wl->addEventSource(idleTimer) != kIOReturnSuccess) { OSSafeReleaseNULL(idleTimer); return; }
+    idlePublish("full");
+    idleTimer->setTimeoutMS(rn_idle::kTickFullMs);
+}
+
+// The soft maximum of the graphics clock. False when the SMU did not take it, or its mailbox is in use (a mode change can hold it for seconds): the next step tries again.
+bool RedNaviProbe::idleClock(uint32_t mhz) {
+    if (!IOLockTryLock(smuLock)) return false;
+    bool ok = false;
+    if (!idleOver) {
+        uint32_t result = 0, resp = 0;
+        idleRc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMaxByFreq, mhz, &result, &resp, 100000);
+        ok = idleRc == 0;
+        if (ok) { idleCapped = mhz != kIdleNoLimit; idleRefused = 0; }
+        else idleRefused++;
+    }
+    IOLockUnlock(smuLock);
+    return ok;
+}
+
+// The work of every connection that is still on the card, 0 when there is none. The workloop must not wait for the queue lock (a submit to a full ring keeps it for two seconds):
+// taken twice in a row counts as the same unfinished work, which is what it means.
+uint64_t RedNaviProbe::unfinishedWork() {
+    if (!IOLockTryLock(queueLock)) return ~0ull;
+    uint64_t key = 0;
+    for (uint32_t v = 1; v <= kVmSpaces; v++)
+        if (const uint64_t k = vmClient[v] ? vmClient[v]->unfinished() : 0) key = key * 1000003 + k;
+    IOLockUnlock(queueLock);
+    return key;
+}
+
+void RedNaviProbe::idleStep() {
+    if (idleOver || !idleTimer) return;
+    uint64_t t, now;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &now);
+    const uint64_t busy = static_cast<uint64_t>(gpuBusyTotalNs), key = unfinishedWork();
+    const uint64_t ns = idleAtNs && now > idleAtNs ? now - idleAtNs : 0;
+    const rn_idle::action a = rn_idle::step(idleGov, busy - idleBusyNs, ns, key && key == idleKey);
+    idleBusyNs = busy;
+    idleAtNs = now;
+    idleKey = key;
+    if (a != rn_idle::kKeep) {
+        if (idleClock(a == rn_idle::kLower ? idleMhz : kIdleNoLimit)) {
+            (a == rn_idle::kLower ? idleLowered : idleRaised)++;
+            rn_idle::done(idleGov, a);
+            idlePublish(idleGov.low ? "low" : "full");
+        } else if (idleRefused && (idleRc == -ETIMEDOUT || idleRefused >= 10)) {   // an SMU that does not answer is left alone
+            IOLog("RedNavi: idle graphics clock: the SMU refuses (%d), stopped\n", idleRc);
+            idlePublish(idleGov.low ? "stopped: low" : "stopped: full");
+            return;
+        }
+    }
+    idleTimer->setTimeoutMS(idleGov.low ? rn_idle::kTickLowMs : rn_idle::kTickFullMs);
+}
+
+// No limit is left behind: before the machine goes down and when the kext stops. After this nothing sets one.
+void RedNaviProbe::idleEnd() {
+    if (!idleTimer) return;
+    idleOver = true;
+    bool locked = false;
+    for (int i = 0; i < 200 && !(locked = IOLockTryLock(smuLock)); i++) IOSleep(5);
+    if (!locked) return;
+    if (idleCapped) {
+        uint32_t result = 0, resp = 0;
+        idleRc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMaxByFreq, kIdleNoLimit, &result, &resp, 100000);
+        if (idleRc == 0) idleCapped = false;
+    }
+    IOLockUnlock(smuLock);
+}
+
+void RedNaviProbe::idlePublish(const char *state) {
+    OSDictionary *out = OSDictionary::withCapacity(10);
+    if (!out) return;
+    if (OSString *s = OSString::withCString(state)) { out->setObject("state", s); s->release(); }
+    rnPublishOne(out, "idle_mhz", idleMhz);
+    rnPublishOne(out, "top_mhz", idleTopMhz);
+    rnPublishOne(out, "raise_pct", rn_idle::kRisePct);
+    rnPublishOne(out, "light_pct", idleGov.lightPct);
+    rnPublishOne(out, "wait_ms", idleGov.holdNs / rn_idle::kMs);
+    rnPublishOne(out, "lowered", idleLowered);
+    rnPublishOne(out, "raised", idleRaised);
+    rnPublishOne(out, "refused", idleRefused);
+    rnPublishOne(out, "rc", static_cast<uint32_t>(idleRc));
+    setProperty("gfx-idle", out);
+    out->release();
+}
+
 void RedNaviProbe::hpdStep() {
     uint32_t dmu = 0;
     if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
@@ -6976,6 +7117,7 @@ bool RedNaviProbe::start(IOService *provider) {
     hpdStart();
     trace("start: power watch");
     powerStart();
+    idleStart();
     trace("start: memory clock");
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     trace("start: register service");
@@ -7086,6 +7228,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 
 void RedNaviProbe::stop(IOService *provider) {
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
+    if (idleTimer) { idleEnd(); idleTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(idleTimer); idleTimer->release(); idleTimer = nullptr; }
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (progressLock) IOLockLock(progressLock);

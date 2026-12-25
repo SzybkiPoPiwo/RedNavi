@@ -103,6 +103,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | Boot-arg | Effect | If absent |
 |---|---|---|
 | `rednavi_gfxclk` | Fixes the graphics clock, 500 to 2800 MHz. | automatic |
+| `rednavi_gfx_idle` | 500 to 2000: holds the graphics clock at this many MHz while the card has little to do, and lifts the limit when it is busy: after 0.1 s of full load, or 0.25 s above 60 %. Not with `rednavi_gfxclk`. State: `gfx-idle` on the `RedNaviProbe` node. Not run on hardware yet. | off |
 | `rednavi_uclk` | Fixes the memory clock, 96 to 1300 MHz. Too low for the display mode gives black flashes. | follows the display mode |
 | `rednavi_uclk_lock` | 1: memory clock always at the top. 0: never raised. | 2, follows the display mode |
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
