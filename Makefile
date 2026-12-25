@@ -252,6 +252,8 @@ test:
 	./build/scanout_layout_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/progress_test.cpp -o build/progress_test
 	./build/progress_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/gfx_idle_test.cpp -o build/gfx_idle_test
+	./build/gfx_idle_test
 	python3 -I tests/host/boot_args_doc_test.py
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
