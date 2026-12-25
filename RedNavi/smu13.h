@@ -21,6 +21,7 @@
 #define PPSMC_MSG_SetToolsDramAddrLow 0x11
 #define PPSMC_MSG_RunDcBtc 0x36
 #define PPSMC_MSG_TransferTableSmu2Dram 0x12
+#define PPSMC_MSG_TransferTableDram2Smu 0x13
 #define PPSMC_MSG_GetDpmFreqByIndex 0x1F
 #define PPSMC_MSG_NotifyPowerSource 0x35
 #define PPSMC_MSG_SetSoftMinByFreq 0x19      // smu_v13_0_0_ppsmc.h; argument (PPCLK_e << 16) | MHz

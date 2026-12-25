@@ -91,6 +91,7 @@
 #include "rn_ddc.h"
 #include "rn_monitor.h"
 #include "rn_gfx_idle.h"
+#include "rn_fan.h"
 #include "mode_regs.h"
 #include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -468,6 +469,16 @@ private:
     bool idleClock(uint32_t mhz);
     void idleEnd();
     void idlePublish(const char *state);
+    // The firmware's fan curve, changed from user space while the machine runs (setProperties "fan", root only; rn_fan.h). Nothing here is done at the start. Not run on hardware yet.
+    rn_fan::table fanBoot {};               // the overdrive table before the first change; with smuLock, as everything below
+    rn_fan::limits fanLow {}, fanHigh {};
+    bool fanKnown {false}, fanChanged {false}, fanZeroChanged {false};
+    int fanTableRead(rn_fan::table &t);
+    int fanTableSend(const rn_fan::table &t);
+    int fanLearn(const char **why);
+    IOReturn fanCommand(const char *what);
+    void fanEnd();
+    void fanPublish(const char *state, int rc, const rn_fan::table &now);
     uint64_t unfinishedWork();
     void hpdStep();
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
@@ -2243,6 +2254,10 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         const uint32_t v = get->unsigned32BitValue();
         return v > 0xff ? kIOReturnBadArgument : ddcGet(static_cast<uint8_t>(v));
     }
+    if (OSString *fan = d && d->getCount() == 1 ? OSDynamicCast(OSString, d->getObject("fan")) : nullptr) {          // "read", "factory" or a curve (rn_fan::parse)
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+        return fanCommand(fan->getCStringNoCopy());
+    }
     return kIOReturnUnsupported;
 }
 
@@ -2497,6 +2512,7 @@ IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOServi
     if (message != kIOMessageSystemWillPowerOff && message != kIOMessageSystemWillRestart) return kIOReturnUnsupported;
     RedNaviProbe *const me = static_cast<RedNaviProbe *>(target);
     me->idleEnd();
+    me->fanEnd();
     uint32_t b2 = 0;
     if (!me->modeLock || !me->dscSink || !me->ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnSuccess;
     bool locked = false;
@@ -6916,6 +6932,119 @@ void RedNaviProbe::idlePublish(const char *state) {
     out->release();
 }
 
+// The firmware's tables go through the driver table address, as in smu_cmn_update_table: the same VRAM the telemetry is read from, so smuLock is held.
+static constexpr uint64_t kSmuTableVram = 0x0C300000ull;
+
+int RedNaviProbe::fanTableRead(rn_fan::table &t) {
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_TransferTableSmu2Dram, rn_fan::kTableOverdrive, nullptr, nullptr, 100000);
+    uint32_t *w = reinterpret_cast<uint32_t *>(&t);
+    for (uint32_t i = 0; !rc && i < sizeof(t) / 4; i++) w[i] = rn_vram_rd32(&gpu, kSmuTableVram + i * 4);
+    return rc;
+}
+
+int RedNaviProbe::fanTableSend(const rn_fan::table &t) {
+    const uint32_t *w = reinterpret_cast<const uint32_t *>(&t);
+    for (uint32_t i = 0; i < sizeof(t) / 4; i++) rn_vram_wr32(&gpu, kSmuTableVram + i * 4, w[i]);
+    for (uint32_t i = 0; i < sizeof(t) / 4; i++) if (rn_vram_rd32(&gpu, kSmuTableVram + i * 4) != w[i]) return -EIO;      // never hand the SMU a table that is not there
+    rn_hdp_flush(&gpu);
+    return rn_smu13_send(&gpu, PPSMC_MSG_TransferTableDram2Smu, rn_fan::kTableOverdrive, nullptr, nullptr, 100000);
+}
+
+// The table as the card has it and the limits from its power table. Only the limits are kept: the power table also names the board (serial number), so its copy is cleared.
+int RedNaviProbe::fanLearn(const char **why) {
+    *why = nullptr;
+    if (fanKnown) return 0;
+    int rc = fanTableRead(fanBoot);
+    if (rc) return rc;
+    rc = rn_smu13_send(&gpu, PPSMC_MSG_TransferTableSmu2Dram, rn_fan::kTableComboPptable, nullptr, nullptr, 100000);
+    if (rc) return rc;
+    uint32_t *lo = reinterpret_cast<uint32_t *>(&fanLow), *hi = reinterpret_cast<uint32_t *>(&fanHigh);
+    for (uint32_t i = 0; i < sizeof(rn_fan::limits) / 4; i++) {
+        lo[i] = rn_vram_rd32(&gpu, kSmuTableVram + rn_fan::kLimitsMinAt + i * 4);
+        hi[i] = rn_vram_rd32(&gpu, kSmuTableVram + rn_fan::kLimitsMaxAt + i * 4);
+    }
+    for (uint32_t o = 0; o < rn_fan::kPptableBytes; o += 4) rn_vram_wr32(&gpu, kSmuTableVram + o, 0);
+    *why = rn_fan::limitsWrong(fanLow, fanHigh);
+    fanKnown = !*why;
+    return 0;
+}
+
+// Sent, read back and compared. A card that does not show the curve afterwards gets its factory rules again.
+IOReturn RedNaviProbe::fanCommand(const char *what) {
+    if (!smuEnabled || !smuLock) return kIOReturnNotReady;
+    if (!asic || !rn_fan::known(asic->mp1.major, asic->mp1.minor, asic->mp1.rev)) return kIOReturnUnsupported;
+    const bool look = !strcmp(what, "read"), factory = !strcmp(what, "factory");
+    rn_fan::curve c;
+    if (!look && !factory && !rn_fan::parse(what, c)) return kIOReturnBadArgument;
+    IOLockLock(smuLock);
+    const char *why = nullptr, *state = nullptr;
+    rn_fan::table now = {};
+    int rc = fanLearn(&why);
+    IOReturn ret = kIOReturnSuccess;
+    if (rc) { state = "the SMU does not answer for its table"; ret = kIOReturnIOError; }
+    else if (why) { state = why; ret = kIOReturnUnsupported; }
+    else if (!look && !factory && (why = rn_fan::curveWrong(c, fanLow, fanHigh))) { state = why; ret = kIOReturnBadArgument; }
+    else if (!look) {
+        const rn_fan::table t = factory ? rn_fan::factory(fanBoot, fanZeroChanged) : rn_fan::with(fanBoot, c);
+        rc = fanTableSend(t);
+        if (!rc) {
+            fanChanged = !factory;
+            fanZeroChanged = !factory && (fanZeroChanged || c.zeroRpm >= 0);
+            rc = fanTableRead(now);
+        }
+        if (rc) { state = "the SMU refuses the table"; ret = kIOReturnIOError; }
+        else if (!rn_fan::taken(t, now)) { state = "the card did not take it, factory rules"; ret = kIOReturnUnsupported; }
+        else state = factory ? "factory" : "curve";
+        if (ret != kIOReturnSuccess && !factory && rc != -ETIMEDOUT && fanTableSend(rn_fan::factory(fanBoot, fanZeroChanged || c.zeroRpm >= 0)) == 0) fanChanged = fanZeroChanged = false;
+    }
+    if (fanKnown && rc != -ETIMEDOUT) {
+        const int again = fanTableRead(now);
+        if (!rc) rc = again;
+        if (!state) state = again ? "the SMU does not answer for its table" : now.mode == rn_fan::kManual ? "curve" : "factory";
+    }
+    fanPublish(state, rc, now);
+    IOLockUnlock(smuLock);
+    IOLog("RedNavi: fan: %s (%d)\n", state, rc);
+    return ret;
+}
+
+// Before the machine goes down and when the kext stops: the factory rules again.
+void RedNaviProbe::fanEnd() {
+    if (!fanChanged || !smuLock) return;
+    bool locked = false;
+    for (int i = 0; i < 200 && !(locked = IOLockTryLock(smuLock)); i++) IOSleep(5);
+    if (!locked) return;
+    if (fanChanged && fanTableSend(rn_fan::factory(fanBoot, fanZeroChanged)) == 0) fanChanged = fanZeroChanged = false;
+    IOLockUnlock(smuLock);
+}
+
+void RedNaviProbe::fanPublish(const char *state, int rc, const rn_fan::table &now) {
+    OSDictionary *out = OSDictionary::withCapacity(24);
+    if (!out) return;
+    if (OSString *s = OSString::withCString(state)) { out->setObject("state", s); s->release(); }
+    rnPublishOne(out, "rc", static_cast<uint32_t>(rc));
+    if (fanKnown) {
+        char text[96];
+        size_t at = 0;
+        for (uint32_t i = 0; i < 6; i++) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%s%u:%u", i ? " " : "", now.temp[i], now.pwm[i]));
+        if (OSString *s = OSString::withCString(text)) { out->setObject("points", s); s->release(); }
+        rnPublishOne(out, "manual", now.mode);
+        rnPublishOne(out, "zero_rpm", now.zeroRpm);
+        rnPublishOne(out, "zero_rpm_stop_c", now.zeroRpmStop);
+        rnPublishOne(out, "min_pwm", now.minPwm);
+        rnPublishOne(out, "target_c", now.targetTemp);
+        rnPublishOne(out, "target_rpm", now.targetRpm);
+        rnPublishOne(out, "limit_rpm", now.limitRpm);
+        rnPublishOne(out, "pwm_from", fanLow.pwm);
+        rnPublishOne(out, "pwm_to", fanHigh.pwm);
+        rnPublishOne(out, "temp_from", fanLow.temp);
+        rnPublishOne(out, "temp_to", fanHigh.temp);
+        rnPublishOne(out, "zero_rpm_settable", (fanHigh.features & rn_fan::kFeatureZeroRpm) != 0);
+    }
+    setProperty("fan", out);
+    out->release();
+}
+
 void RedNaviProbe::hpdStep() {
     uint32_t dmu = 0;
     if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
@@ -7490,6 +7619,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 
 void RedNaviProbe::stop(IOService *provider) {
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
+    fanEnd();
     if (idleTimer) { idleEnd(); idleTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(idleTimer); idleTimer->release(); idleTimer = nullptr; }
     if (displayProbe == this) displayProbe = nullptr;
     if (ddcLock) { IOLockFree(ddcLock); ddcLock = nullptr; }
