@@ -1,0 +1,14 @@
+# RedNaviMonitor (ioreg) and the DDC/CI properties of RedNaviProbe, Gigabyte RX 7700 XT, iiyama PL3486WQ on DP-1, macOS 26.7.5, 2026-12-23.
+"Transport" = "DisplayPort"
+"Product" = "PL3486WQ"
+"VendorID" = 9933
+"ProductID" = 30285
+"DeviceUsagePairs" = ({"DeviceUsagePage"=128,"DeviceUsage"=1})
+"ReportDescriptor" = <05800901a101058209101500256475109501b10209108102c0>
+"kUSBContainerID" = "524E4156-4900-4000-8000-000026CD764D"
+"monitor-sent" = 100
+# RedNaviProbe: ddc-XX is maximum << 16 | value of the VESA code XX (10 brightness, 12 contrast, 62 speaker volume)
+"monitor-hid" = "524E4156-4900-4000-8000-000026CD764D"
+"ddc-10" = 6553700
+"ddc-12" = 6553650
+"ddc-62" = 6553640
