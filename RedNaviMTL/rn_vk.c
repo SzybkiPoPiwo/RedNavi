@@ -3333,8 +3333,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known. It costs
             // two thirds of the frame rate in WebGL Aquarium (10000 fish, RX 7700 XT: 41 fps, 124 without it). RN_VK_DRAWSYNC=0 turns it off, 2 leaves it out
             // between draws that read the same vertices (same_vertices; 121 fps): not tested yet with the capture that showed the defect.
-            // Kept on everywhere: those slices are textured, so turning 2x2 shading of plain colours off (draws_need_sync) says nothing about them.
-            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
+            // rx7700xt-dev: 1 in WindowServer, where the defect was seen, 2 in every other process.
+            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : draws_need_sync() ? 1 : 2;
             if (d && ds && !(ds == 2 && same_vertices(&draws[d - 1], dr))) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
         }
         {   // A colour barrier before every draw that follows another one of the pass. Vulkan's rasterization order should already order
@@ -3343,7 +3343,9 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             // RX 7800 XT with opaque ones too (the login page of Discord: dark and swapped squares while only blended draws had the barrier).
             // On the 7800 XT flushing the colour cache after every draw removes the squares, waiting for the shaders alone does not. The root
             // cause below this code is not known. RN_VK_BLENDSYNC=1 limits it to blended draws, 0 turns it off.
-            int bs = rn_vk_blendsync; if (bs < 0) bs = rn_vk_blendsync = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 2;
+            // rx7700xt-dev: 2 in WindowServer, 0 elsewhere, where 2x2 shading of plain colours is off (draws_need_sync). It halves WebGL Aquarium on
+            // the RX 7700 XT (10000 fish: 52 fps, 111 to 123 without it). The login page of Discord has not been looked at on this card.
+            int bs = rn_vk_blendsync; if (bs < 0) bs = rn_vk_blendsync = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : draws_need_sync() ? 2 : 0;
             if (d && nt && (bs >= 2 || (bs == 1 && dr->pipe->blended)) && !(feedback || prevFeedback)) {
                 VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
