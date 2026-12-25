@@ -79,6 +79,7 @@ The Metal plug-in then offers H.264 and HEVC decoding to every program but Windo
 |---|---|
 | `rednavi_hdmi=1` | Takes over the picture the firmware lit, on HDMI **or** DisplayPort. 0 selects the older DisplayPort-only path (see below). |
 | `rednavi_dp_switch=3` | Moving the cable among all four connectors. 0: HDMI connectors only. 1 and 2 are bring-up stages. |
+| `rednavi_brightness` | 0 leaves out the brightness slider of macOS (a HID device, and its container ID in the monitor's EDID). Without the boot-arg a DisplayPort monitor that answers DDC/CI has it. |
 | `rednavi_hpd_watch=1` | Watches the connectors for a plugged cable. |
 | `rednavi_fb=1` | Gives the screen to macOS through `RedNaviFB.kext`. 0: the firmware's framebuffer stays. |
 | `rednavi_fb_exp=63` | Bit mask of framebuffer behaviours WindowServer expects (the bits are listed in `RedNaviFB/kern_fb.cpp`). |
