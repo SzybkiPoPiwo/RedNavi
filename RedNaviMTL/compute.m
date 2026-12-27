@@ -896,7 +896,9 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             else if (z) { rn_vk_image_discard(zvk, img); img = z; zeroCopy = YES; if (said++ < 6) rn_log("iosurface %u %lux%lu: zero copy", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
             else if (w >= 128 && said++ < 30) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
         }
-        if (!hbuf) [self syncFromSurface];
+        // Not for a surface the card copies in at every use (rn_shadow_load; getBytes copies for itself): the copy on the CPU was two thirds of the time a new texture over a browser's tile took
+        // (2432 x 832: 4.5 ms on the main thread of the program's graphics process), and typing or scrolling makes such tiles all the time.
+        if (!hbuf && !shadow) [self syncFromSurface];
     }
     return self;
 }
@@ -1189,6 +1191,8 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
     // a texture made inside a buffer, written in part: the whole image goes back into the buffer below, so the host copy gets the buffer's rows first
     { RedNaviMTLTexture *root = parent ? parent : self;
       if (root->srcBuf && !level && (region.origin.x || region.origin.y || region.origin.z || region.size.width < w || region.size.height < h)) [root rn_bufferToImage:NO]; }
+    // the same for a surface: syncToSurface below writes the whole host copy back, so a part written over an old host copy lost the rest of the surface
+    if (surf && !level && (region.origin.x || region.origin.y || region.size.width < w || region.size.height < h)) [self syncFromSurface];
     rn_vk_host_lock();
     size_t pitch;                                         // a zero-copy IOSurface image has the surface's row pitch
     uint8_t *dst = rn_level_host(self, img, level, &pitch);
