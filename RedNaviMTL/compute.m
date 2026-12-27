@@ -858,7 +858,9 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     }
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (shadow && cardValid && !parent && !displayScan && surf && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+// In WindowServer the image over the surface's pages (shadow) is parked as well as the card's own: Core Animation makes a texture for every new content of a window, and wiring the pages again
+// took 0.8 ms of its thread each time.
+- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (shadow && cardValid && !parent && !displayScan && surf && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) { if (rn_is_ws() && !parent && surf && zbase_) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, shadow); else rn_vk_image_destroy(rn_vk_shared(), shadow); } if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures (no host memory import in the kext, so a copy): the surface's rows are copied into the host copy of the image before the command buffer runs and, for
 // what the command buffer wrote, back afterwards. The surface's row pitch is its own; the host copy is packed.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
@@ -3351,18 +3353,56 @@ static void rn_log_failed_records(NSArray *records) {
 
 // The card-side copies between a surface and its VRAM image (inside the open batch), and the seed moves of the surfaces so written (an empty write lock, as the CPU copy does).
 static inline BOOL rn_cardcopy(RedNaviMTLTexture *t) { return t->shadow || t->hbuf; }
+// A surface has two counters. IOSurfaceGetSeed gives the one that moves when a write lock is taken, not when it is given back (measured, macOS 26.7.5): a copy made while a program still
+// writes under its lock carries the seed the finished picture will have, and with the skip below the half written one stayed until the next write. The word after it, in the page the kernel
+// shares with every process that holds the surface, moves when the lock is given back: the two are equal while nobody holds a write lock. Neither its place nor its meaning is API, so both
+// are tried on a surface of our own first; where they do not behave, no copy is skipped (rn_seedskip).
+static ptrdiff_t g_seedImpl;                          // the offset of IOSurface's _impl, whose word at 0x78 points to the shared page
+static BOOL rn_seedwords_try(void) {
+    Ivar iv = class_getInstanceVariable(objc_getClass("IOSurface"), "_impl");
+    IOSurfaceRef s = iv ? IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16, (id)kIOSurfaceBytesPerElement: @4}) : NULL;
+    if (!s) return NO;
+    BOOL (^rd)(uint64_t, void *, size_t) = ^BOOL(uint64_t at, void *to, size_t n) { mach_vm_size_t got = 0; return at && mach_vm_read_overwrite(mach_task_self(), at, n, (mach_vm_address_t)to, &got) == KERN_SUCCESS && got == n; };
+    uint64_t impl = 0, page = 0; uint32_t c[2] = {0, 0};
+    BOOL ok = rd((uint64_t)s + ivar_getOffset(iv), &impl, sizeof impl) && rd(impl + 0x78, &page, sizeof page);
+    for (uint32_t i = 0; ok && i < 3; i++) {
+        ok = rd(page + 12, c, sizeof c) && c[0] == i && c[1] == i && IOSurfaceGetSeed(s) == i && IOSurfaceLock(s, 0, NULL) == kIOReturnSuccess;
+        if (!ok) break;
+        ok = rd(page + 12, c, sizeof c) && c[0] == i + 1 && c[1] == i && IOSurfaceGetSeed(s) == i + 1;
+        IOSurfaceUnlock(s, 0, NULL);
+    }
+    CFRelease(s);
+    if (ok) g_seedImpl = ivar_getOffset(iv);
+    rn_log("surface counters: %s", ok ? "the unlock counter is readable" : "no unlock counter, every use copies the surface in");
+    return ok;
+}
+static BOOL rn_seedwords_ok(void) { static BOOL ok; static dispatch_once_t once; dispatch_once(&once, ^{ ok = rn_seedwords_try(); }); return ok; }
+// The seed, and whether nobody holds a write lock. The unlock counter is read first: it never passes the other one, so if the two reads are equal, they were equal at the first one as well.
+static inline BOOL rn_surface_quiet(IOSurfaceRef s, uint32_t *seed) {
+    if (!rn_seedwords_ok()) { *seed = IOSurfaceGetSeed(s); return YES; }
+    const volatile uint32_t *c = *(const volatile uint32_t *const *)(*(uint8_t *const *)((uint8_t *)s + g_seedImpl) + 0x78) + 3;
+    const uint32_t unlocked = c[1];
+    *seed = c[0];
+    return *seed == unlocked;
+}
+// Whether unchanged surfaces are skipped. RN_SEEDSKIP=1 or 0 answers for one process, else the switch /Users/Shared/rednavi-noseedskip turns it off.
+static BOOL rn_seedskip(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("RN_SEEDSKIP"); v = (e ? *e != '0' : access("/Users/Shared/rednavi-noseedskip", F_OK) != 0) && rn_seedwords_ok(); }
+    return v;
+}
 static void rn_shadow_load(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *used) {
-    // The copy in is skipped when the surface has not changed since the card's image last matched it: every writer bumps the seed (our own copy back does, see rn_seed_bump; the CPU does when it
-    // unlocks a write lock; the video decoder does after each frame). A browser's render target is rewritten by the card alone, so after its first use it is never copied in again.
-    // Switch /Users/Shared/rednavi-noseedskip copies in every time, as before.
-    static int off = -1; if (off < 0) off = access("/Users/Shared/rednavi-noseedskip", F_OK) == 0;
+    // The copy in is skipped when the surface has not changed since the card's image last matched it: every writer moves the seed (our own copy back does, see rn_seed_bump; the CPU does when it
+    // takes a write lock; the video decoder does after each frame). A browser's render target is rewritten by the card alone, so after its first use it is never copied in again.
+    // A copy made while somebody holds a write lock is used once and not remembered: the next use copies again.
+    const BOOL skip = rn_seedskip();
     for (RedNaviMTLTexture *t in used) {
         if (!rn_cardcopy(t)) continue;
-        const uint32_t seed = IOSurfaceGetSeed(t->surf);
-        if (!off && t->cardValid && t->cardSeed == seed) { atomic_fetch_add(&g_sc_skip, 1); continue; }   // the video decoder bumps the seed after each frame
+        uint32_t seed; const BOOL quiet = rn_surface_quiet(t->surf, &seed);
+        if (skip && t->cardValid && t->cardSeed == seed) { atomic_fetch_add(&g_sc_skip, 1); continue; }   // the video decoder bumps the seed after each frame
         atomic_fetch_add(&g_sc_copy, 1); atomic_fetch_add(&g_sc_bytes, (unsigned long)t->w * t->h * t->texel); if (!t->cardSeed) atomic_fetch_add(&g_sc_first, 1);
         if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1) : rn_vk_batch_copy_open(vk, t->shadow, t->img)) { t->cardValid = NO; static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
-        else { t->cardSeed = seed; t->cardValid = YES; }
+        else { t->cardSeed = seed; t->cardValid = quiet; }
     }
 }
 static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty) {
@@ -3375,8 +3415,12 @@ static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty)
 // An empty write lock costs about 1.3 us on the desktop.
 static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSet<RedNaviMTLTexture *> *stored) {
     for (RedNaviMTLTexture *t in written) {
-        if (rn_cardcopy(t) && [stored containsObject:t])
-            { if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL); t->cardSeed = IOSurfaceGetSeed(t->surf); t->cardValid = YES; }   // the surface now holds what the card has
+        if (rn_cardcopy(t) && [stored containsObject:t]) {
+            // The surface holds what the card has only if our lock is the next one after the copy in. Any other lock in between is a write the card's image does not have: the next use copies it in.
+            uint32_t now = 0; const BOOL got = IOSurfaceLock(t->surf, 0, &now) == kIOReturnSuccess;
+            if (got) IOSurfaceUnlock(t->surf, 0, NULL);
+            t->cardValid = got && t->cardValid && now == t->cardSeed + 1; t->cardSeed = now;
+        }
         else if (t->zeroCopy && t->surf && IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL);
     }
 }
