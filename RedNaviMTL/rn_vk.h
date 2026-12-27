@@ -210,6 +210,9 @@ int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint
 int rn_vk_batch_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // rn_vk_image_copy at the end of the open batch (the same submit)
 int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // the same, beginning the batch if nothing is recorded yet
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole image to an image of the same size and format on the card, waited for
+int rn_vk_batch_frame(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // a finished frame into a display surface at the end of the open batch: a copy, or a converting blit when the formats differ
+int rn_vk_image_frame(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // the same, submitted and waited for
+int rn_vk_image_holds(const rn_vk_image *im, int format);              // whether the image's texels are laid out as this RN_VK_ format (an sRGB format counts as its plain one)
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);   // a rectangle between two images of the same format on the card
 int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);
 int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets, const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);   // depth: NULL for none

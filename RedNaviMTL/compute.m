@@ -3132,6 +3132,18 @@ static rn_vk_image *rn_vram_as(rn_vk *vk, rn_vk_image *base, MTLPixelFormat pf) 
 }
 // The card copy of the frame the display shows now (staged frames: display surface 0 is not kept up to date, the display scans the leased surfaces). A new ring surface starts from it.
 static rn_vk_image *g_last_shown;
+static os_unfair_lock g_defer_lock = OS_UNFAIR_LOCK_INIT;
+static rn_vk_image *g_defer_src;             // the frame that rests before it is copied (rn_defer_frame)
+void rn_fault(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Drops the card copy kept under a key, and what still points to it.
+static void rn_vram_drop(rn_vk *vk, NSMutableDictionary<NSNumber *, NSValue *> *cache, NSMutableArray<NSNumber *> *order, NSNumber *key) {
+    rn_vk_image *im = (rn_vk_image *)cache[key].pointerValue;
+    if (im == g_last_shown) g_last_shown = NULL;
+    os_unfair_lock_lock(&g_defer_lock); if (g_defer_src == im) g_defer_src = NULL; os_unfair_lock_unlock(&g_defer_lock);
+    rn_vram_views_drop(vk, im);
+    rn_vk_image_destroy(vk, im);
+    [cache removeObjectForKey:key]; [order removeObject:key];
+}
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create) {
     static NSMutableDictionary<NSNumber *, NSValue *> *cache; static NSMutableArray<NSNumber *> *order;
     if (!rt->surf) return NULL;
@@ -3139,19 +3151,28 @@ static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL c
         if (!cache) { cache = [NSMutableDictionary new]; order = [NSMutableArray new]; }
         NSNumber *key = @(((unsigned long long)IOSurfaceGetID(rt->surf) << 32) | ((rt->w & 0xFFFF) << 16) | (rt->h & 0xFFFF));
         NSValue *v = cache[key];
+        const int want = rn_vk_format_of(rt->pf);
+        if (v && want && !rn_vk_image_holds((rn_vk_image *)v.pointerValue, want)) {
+            // macOS gives the id of a freed surface to the next one, so this copy can belong to a surface that is gone and had another format. Passes were drawn into it all the same (their
+            // pipelines follow the image), but the finished frame does not fit the display surface: with one of CoreDisplay's two output surfaces every second frame was lost (measured
+            // 2026-12-27, a BGR10A2 copy left from the login under the id of a BGRA8 surface).
+            rn_log("direct scanout: IOSurface %u came back as another surface (format %d, its old card copy has %d), the old copy is dropped", (unsigned)IOSurfaceGetID(rt->surf), want, rn_vk_image_rnfmt((rn_vk_image *)v.pointerValue));
+            rn_vram_drop(vk, cache, order, key);
+            v = nil;
+        }
         if (v) {        // least recently used goes first: the ring surfaces in use stay at the end, and the copy dropped for a new surface is one nothing has touched for longest
             if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
             return (rn_vk_image *)v.pointerValue;
         }
         if (!create) return NULL;
-        rn_vk_image *img = rn_vk_image_create(vk, rn_vk_format_of(rt->pf), (uint32_t)rt->w, (uint32_t)rt->h);
+        rn_vk_image *img = rn_vk_image_create(vk, want, (uint32_t)rt->w, (uint32_t)rt->h);
         if (!img) return NULL;
-        if (order.count >= 16) { if ((rn_vk_image *)cache[order[0]].pointerValue == g_last_shown) g_last_shown = NULL; rn_vram_views_drop(vk, (rn_vk_image *)cache[order[0]].pointerValue); rn_vk_image_destroy(vk, (rn_vk_image *)cache[order[0]].pointerValue); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
+        if (order.count >= 16) rn_vram_drop(vk, cache, order, order[0]);
         cache[key] = [NSValue valueWithPointer:img]; [order addObject:key];
         // A new ring surface starts with whatever the card's memory held, and CoreDisplay draws only what changed into it: the picture on the screen is its best starting point.
         rn_vk_image *shown = g_last_shown ? g_last_shown : rn_scanout_image(vk, rt->w, rt->h);
-        int copied = shown ? rn_vk_image_copy(vk, shown, img) : 0;
-        if (copied && shown == g_last_shown) { shown = rn_scanout_image(vk, rt->w, rt->h); copied = shown ? rn_vk_image_copy(vk, shown, img) : 0; }      // the last frame was of another mode
+        int copied = shown ? rn_vk_image_frame(vk, shown, img) : 0;
+        if (copied && shown == g_last_shown) { shown = rn_scanout_image(vk, rt->w, rt->h); copied = shown ? rn_vk_image_frame(vk, shown, img) : 0; }      // the last frame was of another mode
         if (copied) rn_log("direct scanout: the card copy for IOSurface %u could not be filled from the scanout", (unsigned)IOSurfaceGetID(rt->surf));
         {   // Experiment switch /Users/Shared/rednavi-magenta: a new ring surface starts as bright magenta instead of the picture on the screen, so that tiles CoreDisplay never draws show up.
             static int mag = -1;
@@ -3211,12 +3232,11 @@ static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h);
 // within 4 ms), and a copy after the first of them shows an unfinished picture. The copy into the scanout therefore waits: it is made when a command buffer draws into another
 // surface, or when nothing more was drawn into this one for RN_DEFER_MS (12 ms). /Users/Shared/rednavi-nodefer keeps the copy at the end of every command buffer.
 static int rn_defer_on(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-nodefer", F_OK) != 0; return v; }
-static os_unfair_lock g_defer_lock = OS_UNFAIR_LOCK_INIT;
-static rn_vk_image *g_defer_src; static size_t g_defer_w, g_defer_h; static uint64_t g_defer_gen;
+static size_t g_defer_w, g_defer_h; static uint64_t g_defer_gen;      // with g_defer_src, under g_defer_lock
 static void rn_defer_copy(rn_vk_image *src, size_t w, size_t h) {
     rn_vk *vk = rn_vk_shared();
     rn_vk_image *scan = rn_scanout_image(vk, w, h);
-    if (scan && rn_vk_image_copy(vk, src, scan) == 0) { rn_frame_note(src); rn_scan_dump(src, w, h); }
+    if (scan && rn_vk_image_frame(vk, src, scan) == 0) { rn_frame_note(src); rn_scan_dump(src, w, h); }
 }
 // How long a frame may rest before it is copied although nothing else was drawn: the Launchpad folder animation has command buffers 3 to 18 ms apart inside one frame, and a copy after 3 ms
 // showed half frames (flicker between the two pictures and a black top, 2026-11-22; the same animation was clean with direct scanout off). Not verified that 12 ms is enough.
@@ -4162,11 +4182,12 @@ static atomic_bool g_any_userptr;      // a buffer over caller memory was made i
     }
     if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // staged frame: the copy into a leased display surface rides in the same submit
         uint32_t sl = 0; rn_vk_image *stage = rn_stage_lease(vk, scanId, scanW, scanH, &sl);
-        if (stage && rn_vk_batch_copy(vk, scanSrc, stage) == 0) { scanStaged = YES; scanSlot = sl; scanCopied = YES; }
+        if (stage && rn_vk_batch_frame(vk, scanSrc, stage) == 0) { scanStaged = YES; scanSlot = sl; scanCopied = YES; }
+        else if (stage) { static atomic_uint said; if (atomic_fetch_add(&said, 1) < 5) rn_fault("a finished frame is not shown: IOSurface %u, %lux%lu, format %d, does not go into a display surface of format %d", scanId, (unsigned long)scanW, (unsigned long)scanH, rn_vk_image_rnfmt(scanSrc), rn_vk_image_rnfmt(stage)); }
     }
     if (vk && scanSrc && st != MTLCommandBufferStatusError && !scanStaged && !rn_defer_on()) {       // the scanout copy rides in the same submit as the passes
         rn_vk_image *scan = rn_scanout_image(vk, scanW, scanH);
-        if (scan && rn_vk_batch_copy(vk, scanSrc, scan) == 0) scanCopied = YES;
+        if (scan && rn_vk_batch_frame(vk, scanSrc, scan) == 0) scanCopied = YES;
     }
     if (vk) rn_shadow_store(vk, shadowDirty);
     if (vk) { const int br = rn_vk_batch_end(vk); if (br) { [self fail:[NSString stringWithFormat:@"render passes failed (%d)", br]]; rn_log_failed_records(records); } }
@@ -4223,7 +4244,7 @@ static atomic_bool g_any_userptr;      // a buffer over caller memory was made i
     else if (scanSrc && st != MTLCommandBufferStatusError && rn_defer_on()) { rn_frame_done(); rn_defer_frame(scanSrc, scanW, scanH); }
     else if (scanSrc && st != MTLCommandBufferStatusError) {      // the frame reaches the scanout before the buffer is reported complete: a completion handler lets the client reuse the surface
         rn_vk_image *scan = scanCopied ? NULL : rn_scanout_image(rn_vk_shared(), scanW, scanH);
-        if (scanCopied || (scan && rn_vk_image_copy(rn_vk_shared(), scanSrc, scan) == 0)) { rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
+        if (scanCopied || (scan && rn_vk_image_frame(rn_vk_shared(), scanSrc, scan) == 0)) { rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
         else { static unsigned said; if (said++ < 20) rn_log("direct scanout: the finished frame (%lux%lu) could not be copied into the scanout", (unsigned long)scanW, (unsigned long)scanH); }
     }
     if (queuedTex) {        // the card's work is done and the surfaces are written back: host accesses to the textures may go on

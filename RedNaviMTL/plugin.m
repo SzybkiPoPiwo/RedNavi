@@ -39,6 +39,15 @@ __attribute__((constructor)) static void rn_diag_init(void) {
     rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || access("/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/rednavi-log", F_OK) == 0 ||   // the second path is readable from a sandboxed process (a browser's GPU process)
                 getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;
 }
+// A lost picture is logged without the diagnostics too (as an error of the same subsystem, category fault): frames that were refused without a word looked like a slow card.
+// `log show --predicate 'subsystem == "org.rednavi.metal"'`. For what cannot happen on every frame: the caller limits the lines.
+void rn_log(const char *fmt, ...);
+void rn_fault(const char *fmt, ...) {
+    static os_log_t log; static dispatch_once_t once;
+    dispatch_once(&once, ^{ log = os_log_create("org.rednavi.metal", "fault"); });
+    char text[512]; va_list ap; va_start(ap, fmt); const int m = vsnprintf(text, sizeof(text), fmt, ap); va_end(ap);
+    if (m >= 0) { os_log_error(log, "%{public}s", text); rn_log("%s", text); }
+}
 void rn_log(const char *fmt, ...) {
     if (!rn_diag) return;
     static char name[64];

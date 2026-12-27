@@ -3522,7 +3522,7 @@ void *rn_vk_symbol(rn_vk *vk, const char *name) { return vk && vk->lib ? dlsym(v
 
 // Copies the whole of one image to another of the same format and size on the card (both stay in GENERAL layout), submitted and waited for. For a render result in VRAM into the
 // display's own surface: the copy runs at memory speed, with no PCIe traffic when the destination is VRAM. 0 on success.
-static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst) {
+static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, int blit) {     // blit: the first level only, each value converted to the format of dst
     rn_vk_image *both[2] = {src, dst};
     images_in(vk, cb, both, 2);
     VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
@@ -3533,13 +3533,32 @@ static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_i
     if (nl < 1) nl = 1;
     if (nl > 16) nl = 16;
     for (uint32_t l = 0; l < nl; l++) rg[l] = (VkImageCopy){.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src->blevel + l, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst->blevel + l, 0, 1}, .extent = {lvl_dim(src->w, l), lvl_dim(src->h, l), 1}};
-    vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, nl, rg);
+    if (blit) {
+        const VkOffset3D end = {(int32_t)src->w, (int32_t)src->h, 1};
+        VkImageBlit b = {.srcSubresource = rg[0].srcSubresource, .srcOffsets = {{0, 0, 0}, end}, .dstSubresource = rg[0].dstSubresource, .dstOffsets = {{0, 0, 0}, end}};
+        vk->CmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+    } else vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, nl, rg);
     images_mark_gpu(&dst, 1);                    // the destination's host copy is older than the image now: without the mark a later host access worked on the old pixels and uploaded them again
     VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
 }
+// The way from a finished frame to a display surface. The display scans BGRA8; the card copy of the frame's IOSurface can have more bits (CoreDisplay draws into BGR10A2 surfaces at
+// times), and a copy does not convert. 0: cannot be shown, 1: the same bits, 2: a blit. An sRGB format counts as its plain one: its bits are what the display takes, a blit would decode them.
+static VkFormat plain_format(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : f == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : f; }
+static int frame_format(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f == VK_FORMAT_R16G16B16A16_SFLOAT; }
+static int frame_way(const rn_vk_image *s, const rn_vk_image *d) {
+    if (!s || !d || s->w != d->w || s->h != d->h || RN_IMG_MS(s) || RN_IMG_MS(d)) return 0;
+    if (plain_format(s->fmt) == plain_format(d->fmt)) return 1;
+    return frame_format(s->fmt) && frame_format(d->fmt) ? 2 : 0;
+}
+int rn_vk_image_holds(const rn_vk_image *im, int format) { return im && plain_format(im->fmt) == plain_format(vk_format(format)); }
+static int copy_now(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, int blit);
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt || RN_IMG_MS(src) || RN_IMG_MS(dst)) return 6;   // a multisample image is copied only by a resolve
+    return copy_now(vk, src, dst, 0);
+}
+int rn_vk_image_frame(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) { const int way = frame_way(src, dst); return way ? copy_now(vk, src, dst, way == 2) : 6; }
+static int copy_now(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, int blit) {
     batch_lock();                                // the command pool and the queue are single: also when the caller is not the committing thread
     batch_flush(vk);
     g_readback_vk = vk;                          // a copy can be the first thing a process does on the card: the destination must be readable afterwards
@@ -3548,7 +3567,7 @@ int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { batch_unlock(); return 2; }
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
-    record_copy(vk, cb, src, dst);
+    record_copy(vk, cb, src, dst, blit);
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
@@ -3586,7 +3605,7 @@ int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
         if (b && rn_vk_batch_host_copy(vk, card, b, 0, host->hostpitch, 0, 0, host->w, host->h, src->hostmem) == 0) { batch_hold(vk, host); batch_unlock(); return 0; }
     }
     VkCommandBuffer cb = batch_cb(vk);
-    if (cb) { record_copy(vk, cb, src, dst); batch_hold(vk, src); batch_hold(vk, dst); }
+    if (cb) { record_copy(vk, cb, src, dst, 0); batch_hold(vk, src); batch_hold(vk, dst); }
     batch_unlock();
     return cb ? 0 : rn_vk_image_copy(vk, src, dst);
 }
@@ -3594,7 +3613,15 @@ int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
 int rn_vk_batch_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt || RN_IMG_MS(src) || RN_IMG_MS(dst)) return 6;   // a multisample image is copied only by a resolve
     if (!vk->brec) return rn_vk_image_copy(vk, src, dst);
-    record_copy(vk, vk->rcb, src, dst);
+    record_copy(vk, vk->rcb, src, dst, 0);
+    batch_hold(vk, src); batch_hold(vk, dst);
+    return 0;
+}
+int rn_vk_batch_frame(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
+    const int way = frame_way(src, dst);
+    if (!way) return 6;
+    if (!vk->brec) return copy_now(vk, src, dst, way == 2);
+    record_copy(vk, vk->rcb, src, dst, way == 2);
     batch_hold(vk, src); batch_hold(vk, dst);
     return 0;
 }
